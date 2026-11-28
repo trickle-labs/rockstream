@@ -5199,6 +5199,181 @@ async fn service_principal_deletion_survives_release_process_restart() {
 }
 
 #[tokio::test]
+async fn last_management_administrator_grant_removal_is_rejected_across_release_restart() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("control-storage");
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut management = wait_for_release_management_client(management_address, &pki).await;
+    let operation_id = "00000000-0000-4000-8000-000000000125";
+    let response = management
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: 1,
+            expected_revision: 1,
+            expected_grantor_revision: 1,
+            idempotency_key: operation_id.to_owned(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .expect("release process should return the rejected grant operation")
+        .into_inner();
+    assert_eq!(
+        response.protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    let mut operation = response.operation.expect("failed grant operation");
+    assert!(chrono::DateTime::parse_from_rfc3339(&operation.started_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&operation.updated_at).is_ok());
+    let returned_operation = operation.clone();
+    operation.started_at = "<timestamp>".to_owned();
+    operation.updated_at = "<timestamp>".to_owned();
+    assert_eq!(
+        operation,
+        ManagementWireOperation {
+            operation_id: operation_id.to_owned(),
+            kind: "security_principal_grants".to_owned(),
+            state: "failed".to_owned(),
+            started_at: "<timestamp>".to_owned(),
+            updated_at: "<timestamp>".to_owned(),
+            progress: "100%".to_owned(),
+            phase: "security_policy_rejected".to_owned(),
+            error_code: String::new(),
+            next_steps: vec![
+                "Review current authority and principal revisions before submitting a new mutation."
+                    .to_owned()
+            ],
+            source_version: format!("operation-record:{MANAGEMENT_OPERATION_RECORD_VERSION}"),
+            result_json: r#"{"reason":"RS-2401: grant mutation would remove the last mTLS management administrator","status":"failed"}"#.to_owned(),
+        }
+    );
+    drop(management);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    drop(process);
+
+    let store = rockstream_storage::build_runtime_object_store(
+        &storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let catalog = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .get_security_principal(PrincipalId(1))
+            .await
+            .unwrap(),
+        Some(mtls_principal_with_fingerprint(certificate_sha256(
+            &pki.cli_cert_path
+        )))
+    );
+    let mut audit_records: Vec<_> = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.correlation == AuditCorrelation::Observed(operation_id.to_owned()))
+        .collect();
+    audit_records.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    assert_eq!(audit_records.len(), 2);
+    for record in &mut audit_records {
+        assert!(record.timestamp_ms > 0);
+        record.timestamp_ms = 0;
+    }
+    assert_eq!(
+        audit_records,
+        vec![
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!("management-security-grants-completion:{operation_id}"),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationCompletion,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed(operation_id.to_owned()),
+                operation_id: AuditField::Known(operation_id.to_owned()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            },
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!("management-security-grants-start:{operation_id}"),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationStart,
+                outcome: SecurityAuditOutcome::Success,
+                correlation: AuditCorrelation::Observed(operation_id.to_owned()),
+                operation_id: AuditField::Known(operation_id.to_owned()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            },
+        ]
+    );
+    drop(catalog);
+
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut management = wait_for_release_management_client(management_address, &pki).await;
+    assert_eq!(
+        management
+            .get_operation(GetOperationRequest {
+                protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+                operation_id: operation_id.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .operation
+            .unwrap(),
+        returned_operation
+    );
+    drop(management);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+}
+
+#[tokio::test]
 async fn management_grant_persists_across_restart_and_storage_outage_rejects_mutations() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
