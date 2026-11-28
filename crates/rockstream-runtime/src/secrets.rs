@@ -108,6 +108,19 @@ impl WorkerSecretManager {
         }
     }
 
+    fn publish_fill(&self, cache: &WorkerSecretCache) {
+        let entries = cache.len();
+        let bytes = cache.bytes_used();
+        let previous_entries = self.fill_level.swap(entries, Ordering::Relaxed);
+        let previous_bytes = self.fill_bytes.swap(bytes, Ordering::Relaxed);
+        rockstream_types::metrics::update_worker_secret_cache_fill(
+            previous_entries,
+            entries,
+            previous_bytes,
+            bytes,
+        );
+    }
+
     pub fn worker_identity(&self) -> &str {
         &self.worker_identity
     }
@@ -155,8 +168,7 @@ impl WorkerSecretManager {
         cache.pending.remove(&key);
         cache.entry_bytes.remove(&key);
         cache.pending_bytes.remove(&key);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         drop(cache);
         if !retry {
             self.refresh_targets.write().remove(&key);
@@ -194,8 +206,7 @@ impl WorkerSecretManager {
                 cache.entry_bytes.insert(key.clone(), bytes);
             }
         }
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         keys.len()
     }
 
@@ -278,8 +289,7 @@ impl WorkerSecretManager {
         let cache_key = (resolved.workload_id, resolved.secret_name.clone());
         let mut cache = self.cache.write();
         cache.remove_expired(now_secs);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         let active = cache.entries.contains_key(&cache_key);
         let pending = cache.pending.contains_key(&cache_key);
         if (!active && !pending && cache.len() >= MAX_WORKER_SECRET_TOKENS)
@@ -294,8 +304,7 @@ impl WorkerSecretManager {
             cache.entries.insert(cache_key.clone(), resolved.clone());
             cache.entry_bytes.insert(cache_key, payload_bytes);
         }
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         Ok(resolved)
     }
 
@@ -308,8 +317,7 @@ impl WorkerSecretManager {
     ) -> Option<ResolvedSecret> {
         let mut cache = self.cache.write();
         cache.remove_expired(now_secs);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         cache
             .entries
             .get(&(workload_id, secret_name.to_owned()))
@@ -323,6 +331,17 @@ impl WorkerSecretManager {
     /// Return the serialized credential payload bytes retained by this worker.
     pub fn fill_bytes(&self) -> usize {
         self.fill_bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for WorkerSecretManager {
+    fn drop(&mut self) {
+        rockstream_types::metrics::update_worker_secret_cache_fill(
+            self.fill_level.load(Ordering::Relaxed),
+            0,
+            self.fill_bytes.load(Ordering::Relaxed),
+            0,
+        );
     }
 }
 
@@ -403,10 +422,7 @@ mod tests {
             cache
                 .entry_bytes
                 .insert(cache_key, MAX_WORKER_SECRET_CACHE_BYTES);
-            manager.fill_level.store(cache.len(), Ordering::Relaxed);
-            manager
-                .fill_bytes
-                .store(cache.bytes_used(), Ordering::Relaxed);
+            manager.publish_fill(&cache);
         }
 
         let resolved = manager.resolve_token(&token, token.issued_at).unwrap();
@@ -512,10 +528,7 @@ mod tests {
                 .entry_bytes
                 .insert(key, MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES);
         }
-        manager.fill_level.store(cache.len(), Ordering::Relaxed);
-        manager
-            .fill_bytes
-            .store(cache.bytes_used(), Ordering::Relaxed);
+        manager.publish_fill(&cache);
         assert_eq!(
             cache.bytes_used(),
             63 * MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES + old_payload_bytes
@@ -563,5 +576,81 @@ mod tests {
             manager.fill_bytes(),
             63 * MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES + exact_payload_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn entry_limit_accepts_exact_fill_and_rejects_overflow_without_eviction() {
+        let store = SecretStore::new(
+            None,
+            Arc::new(EnvKekProvider::from_passphrase("worker-entry-budget-kek")),
+        );
+        for name in ["admitted", "overflow"] {
+            store
+                .create_secret(
+                    0,
+                    name,
+                    SecretType::BearerToken,
+                    HashMap::from([("credential".to_owned(), name.to_owned())]),
+                    "test",
+                )
+                .await
+                .unwrap();
+        }
+        let workload_id = WorkloadId(17);
+        let admitted_token = store
+            .issue_worker_token(0, workload_id, "admitted", "worker-7", 60, "test")
+            .await
+            .unwrap();
+        let overflow_token = store
+            .issue_worker_token(0, workload_id, "overflow", "worker-7", 60, "test")
+            .await
+            .unwrap();
+        let manager = WorkerSecretManager::new("worker-7");
+        {
+            let mut cache = manager.cache.write();
+            for index in 0..MAX_WORKER_SECRET_TOKENS - 1 {
+                let filler_workload = WorkloadId(100 + index as u64);
+                let filler_name = format!("filler-{index}");
+                let key = (filler_workload, filler_name.clone());
+                cache.entries.insert(
+                    key.clone(),
+                    ResolvedSecret {
+                        workload_id: filler_workload,
+                        secret_name: filler_name.clone(),
+                        secret_type: SecretType::BearerToken,
+                        payload: HashMap::new(),
+                        token_id: filler_name,
+                        expires_at: admitted_token.expires_at,
+                    },
+                );
+                cache.entry_bytes.insert(key, 0);
+            }
+            manager.publish_fill(&cache);
+        }
+
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS - 1);
+        let admitted = manager
+            .resolve_token(&admitted_token, admitted_token.issued_at)
+            .unwrap();
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS);
+        assert!(manager
+            .get(workload_id, "admitted", admitted_token.issued_at)
+            .is_some_and(|secret| secret.token_id == admitted.token_id));
+
+        let error = match manager.resolve_token(&overflow_token, overflow_token.issued_at) {
+            Ok(_) => panic!("cache must reject the entry beyond its limit"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "[RS-3601] secret token cache is full. Next steps: remove unused secret bindings before retrying."
+        );
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS);
+        assert!(manager
+            .get(workload_id, "overflow", overflow_token.issued_at)
+            .is_none());
+        assert!(manager
+            .get(workload_id, "admitted", admitted_token.issued_at)
+            .is_some_and(|secret| secret.token_id == admitted.token_id));
     }
 }

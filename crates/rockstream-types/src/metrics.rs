@@ -442,6 +442,8 @@ struct MetricRegistry {
     support_artifact_retained_bytes: u64,
     support_artifact_capacity_count: u64,
     support_artifact_capacity_bytes: u64,
+    worker_secret_cache_entries: u64,
+    worker_secret_cache_bytes: u64,
 
     // SRE Observability metrics
     compaction_bytes_reclaimed: HashMap<u16, Counter>,
@@ -604,6 +606,8 @@ impl MetricRegistry {
             support_artifact_retained_bytes: 0,
             support_artifact_capacity_count: 0,
             support_artifact_capacity_bytes: 0,
+            worker_secret_cache_entries: 0,
+            worker_secret_cache_bytes: 0,
             compaction_bytes_reclaimed: HashMap::new(),
             duplicate_dropped_total: HashMap::new(),
             tombstone_bytes: HashMap::new(),
@@ -1352,6 +1356,8 @@ pub fn reset_all() {
         reg.support_artifact_retained_bytes = 0;
         reg.support_artifact_capacity_count = 0;
         reg.support_artifact_capacity_bytes = 0;
+        reg.worker_secret_cache_entries = 0;
+        reg.worker_secret_cache_bytes = 0;
         reg.compaction_bytes_reclaimed.clear();
         reg.duplicate_dropped_total.clear();
         reg.tombstone_bytes.clear();
@@ -2666,6 +2672,24 @@ pub fn set_support_artifact_storage_metrics(
     });
 }
 
+pub fn update_worker_secret_cache_fill(
+    previous_entries: usize,
+    entries: usize,
+    previous_bytes: usize,
+    bytes: usize,
+) {
+    with_registry(|reg| {
+        reg.worker_secret_cache_entries = reg
+            .worker_secret_cache_entries
+            .saturating_sub(previous_entries as u64)
+            .saturating_add(entries as u64);
+        reg.worker_secret_cache_bytes = reg
+            .worker_secret_cache_bytes
+            .saturating_sub(previous_bytes as u64)
+            .saturating_add(bytes as u64);
+    });
+}
+
 pub fn set_security_audit_degraded(degraded: bool) {
     with_registry(|reg| reg.security_audit_degraded = degraded);
 }
@@ -2770,6 +2794,21 @@ pub fn generate_prometheus_metrics() -> String {
         out.push_str(&format!(
             "support_artifact_capacity_bytes {}\n\n",
             reg.support_artifact_capacity_bytes
+        ));
+
+        out.push_str(
+            "# HELP worker_secret_cache_entries Entries retained in worker secret-token caches.\n",
+        );
+        out.push_str("# TYPE worker_secret_cache_entries gauge\n");
+        out.push_str(&format!(
+            "worker_secret_cache_entries {}\n",
+            reg.worker_secret_cache_entries
+        ));
+        out.push_str("# HELP worker_secret_cache_bytes Serialized credential payload bytes retained in worker secret-token caches.\n");
+        out.push_str("# TYPE worker_secret_cache_bytes gauge\n");
+        out.push_str(&format!(
+            "worker_secret_cache_bytes {}\n\n",
+            reg.worker_secret_cache_bytes
         ));
 
         // 1. merge_law_applied_total
@@ -3848,6 +3887,51 @@ mod tests {
     /// concurrent test threads don't corrupt each other's `reset_all` / `inc`
     /// sequences.
     static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn worker_secret_cache_fill_metrics_aggregate_manager_replacements() {
+        let _g = TEST_LOCK.lock().unwrap();
+        reset_all();
+        let metric_lines = || {
+            generate_prometheus_metrics()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("# HELP worker_secret_cache_")
+                        || line.starts_with("# TYPE worker_secret_cache_")
+                        || line.starts_with("worker_secret_cache_")
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        update_worker_secret_cache_fill(0, 1, 0, 40);
+        update_worker_secret_cache_fill(0, 2, 0, 60);
+        assert_eq!(
+            metric_lines(),
+            [
+                "# HELP worker_secret_cache_entries Entries retained in worker secret-token caches.",
+                "# TYPE worker_secret_cache_entries gauge",
+                "worker_secret_cache_entries 3",
+                "# HELP worker_secret_cache_bytes Serialized credential payload bytes retained in worker secret-token caches.",
+                "# TYPE worker_secret_cache_bytes gauge",
+                "worker_secret_cache_bytes 100",
+            ]
+        );
+
+        update_worker_secret_cache_fill(1, 0, 40, 0);
+        update_worker_secret_cache_fill(2, 0, 60, 0);
+        assert_eq!(
+            metric_lines(),
+            [
+                "# HELP worker_secret_cache_entries Entries retained in worker secret-token caches.",
+                "# TYPE worker_secret_cache_entries gauge",
+                "worker_secret_cache_entries 0",
+                "# HELP worker_secret_cache_bytes Serialized credential payload bytes retained in worker secret-token caches.",
+                "# TYPE worker_secret_cache_bytes gauge",
+                "worker_secret_cache_bytes 0",
+            ]
+        );
+    }
 
     #[test]
     fn jwks_cache_size_metric_aggregates_live_issuer_caches() {

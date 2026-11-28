@@ -377,6 +377,49 @@ async fn wait_for_gateway(process: &mut Child, address: std::net::SocketAddr) {
     }
 }
 
+async fn read_worker_secret_cache_metrics(address: std::net::SocketAddr) -> Option<Vec<String>> {
+    let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    let body = response.split_once("\r\n\r\n")?.1;
+    let lines = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("worker_secret_cache_entries ")
+                || line.starts_with("worker_secret_cache_bytes ")
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    (lines.len() == 2).then_some(lines)
+}
+
+async fn wait_for_worker_secret_cache_metrics(
+    address: std::net::SocketAddr,
+    entries: u64,
+    bytes: u64,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    let expected = vec![
+        format!("worker_secret_cache_entries {entries}"),
+        format!("worker_secret_cache_bytes {bytes}"),
+    ];
+    tokio::time::timeout(timeout, async move {
+        loop {
+            if read_worker_secret_cache_metrics(address).await.as_deref()
+                == Some(expected.as_slice())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+}
+
 async fn oidc_authentication_error(
     port: u16,
     token: &str,
@@ -3684,22 +3727,26 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         "",
     );
     wait_for_gateway(&mut gateway_process.0, gateway_address).await;
+    let worker_dir = temp.path().join("worker-process");
+    std::fs::create_dir_all(&worker_dir).unwrap();
     let worker_storage = temp.path().join("worker-storage");
-    let (worker, worker_handle) = rockstream_runtime::client::start_worker_client_with_tls(
-        1,
-        &address.to_string(),
+    let worker_exchange_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr_arg = worker_metrics_addr.to_string();
+    let mut worker_process = start_worker_shuffle_process(
+        &worker_dir,
         &worker_storage,
-        pki.worker_tls_config(1),
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while worker.worker_id().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        address,
+        worker_exchange_addr,
+        &pki,
+        1,
+        Some(&worker_metrics_addr_arg),
+    );
+    wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .unwrap();
 
     let mut request = DeploymentRequest {
         version: DEPLOYMENT_DESCRIPTOR_VERSION,
@@ -3761,10 +3808,6 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         .deploy_delegated(request.clone(), &assertion)
         .await
         .unwrap();
-    assert!(worker.leases().iter().any(|lease| worker
-        .get_deployment(request.workload_id, lease.shard_id)
-        .is_some()));
-
     let denial_record = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             catalog.refresh().await.unwrap();
@@ -3781,16 +3824,10 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release control process must deny delegated secret use without actor scope");
-    assert!(worker
-        .secret(
-            request.workload_id,
-            "kafka",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .is_none());
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .expect("denied release-process secret request must leave the worker cache empty");
+    assert!(worker_process.0.try_wait().unwrap().is_none());
     assert_eq!(
         catalog
             .get_security_principal(actor.id)
@@ -3861,7 +3898,8 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         scope: secret_scope.clone(),
     });
     drop(management);
-    worker_handle.abort();
+    worker_process.0.kill().unwrap();
+    worker_process.0.wait().unwrap();
     gateway_process.0.kill().unwrap();
     gateway_process.0.wait().unwrap();
     process.0.kill().unwrap();
@@ -3902,21 +3940,23 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         "",
     );
     wait_for_gateway(&mut gateway_process.0, gateway_address).await;
-    let (worker, worker_handle) = rockstream_runtime::client::start_worker_client_with_tls(
-        1,
-        &address.to_string(),
+    let worker_exchange_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr_arg = worker_metrics_addr.to_string();
+    let mut worker_process = start_worker_shuffle_process(
+        &worker_dir,
         &worker_storage,
-        pki.worker_tls_config(1),
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while worker.worker_id().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        address,
+        worker_exchange_addr,
+        &pki,
+        1,
+        Some(&worker_metrics_addr_arg),
+    );
+    wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .unwrap();
     let gateway = rockstream_runtime::data_plane::DataPlaneClient::new(address.to_string())
         .with_internal_tls(&pki.gateway_tls_config())
         .unwrap();
@@ -3951,24 +3991,22 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release control process must accept the updated actor revision");
-    let resolved = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(secret) = worker.secret(
-                request.workload_id,
-                "kafka",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            ) {
-                break secret;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let expected_secret_bytes = serde_json::to_vec(&std::collections::HashMap::from([(
+        "password".to_owned(),
+        "release-worker-secret".to_owned(),
+    )]))
+    .unwrap()
+    .len() as u64;
+    let resolved = wait_for_worker_secret_cache_metrics(
+        worker_metrics_addr,
+        1,
+        expected_secret_bytes,
+        Duration::from_secs(10),
+    )
     .await;
     if resolved.is_err() {
-        worker_handle.abort();
+        let _ = worker_process.0.kill();
+        let _ = worker_process.0.wait();
         gateway_process.0.kill().unwrap();
         gateway_process.0.wait().unwrap();
         process.0.kill().unwrap();
@@ -3983,21 +4021,12 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
             .unwrap();
         let records = recovered.list_security_audit_records().await.unwrap();
         panic!(
-            "worker secret refresh timed out; new records: {:?}",
+            "worker process secret cache did not fill; new records: {:?}",
             &records[audit_before.len()..]
         );
     }
-    let resolved = resolved.unwrap();
     let secret_received_at = Instant::now();
-    assert_eq!(resolved.workload_id, request.workload_id);
-    assert_eq!(resolved.secret_name, "kafka");
-    assert_eq!(
-        resolved.payload,
-        std::collections::HashMap::from([(
-            "password".to_owned(),
-            "release-worker-secret".to_owned(),
-        )])
-    );
+    assert!(worker_process.0.try_wait().unwrap().is_none());
 
     let mut management = wait_for_management_client(management_address, &pki).await;
     let revoke_operation_id = uuid::Uuid::new_v4().to_string();
@@ -4064,31 +4093,14 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release worker did not periodically reauthorize the revoked secret");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if worker
-                .secret(
-                    request.workload_id,
-                    "kafka",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .is_none()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("denied release-process refresh must remove the cached worker secret");
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(35))
+        .await
+        .expect("denied release-process refresh must empty the worker process cache");
     assert!(
         secret_received_at.elapsed() < Duration::from_secs(60),
         "the token expired before the periodic refresh denial"
     );
-    assert_eq!(worker.worker_id(), Some(WorkerId(1)));
+    assert!(worker_process.0.try_wait().unwrap().is_none());
     let refresh_event_id = refresh_denial
         .event_id
         .strip_prefix("gateway-delegation:")
@@ -4117,7 +4129,8 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         }
     );
 
-    worker_handle.abort();
+    worker_process.0.kill().unwrap();
+    worker_process.0.wait().unwrap();
     gateway_process.0.kill().unwrap();
     gateway_process.0.wait().unwrap();
     process.0.kill().unwrap();
@@ -12727,6 +12740,7 @@ async fn worker_peer_certificate_rejections_are_audited_by_release_process() {
         exchange_addr,
         &pki,
         3,
+        None,
     );
     wait_for_gateway(&mut worker.0, exchange_addr).await;
     let audit_path = storage.join("audit.jsonl");
@@ -12970,6 +12984,7 @@ async fn worker_shuffle_mtls_rollover_preserves_release_process_stream() {
         server_addr,
         &pki,
         3,
+        None,
     );
     let mut client_worker = start_worker_shuffle_process(
         &client_dir,
@@ -12978,6 +12993,7 @@ async fn worker_shuffle_mtls_rollover_preserves_release_process_stream() {
         client_addr,
         &pki,
         4,
+        None,
     );
     wait_for_gateway(&mut server.0, server_addr).await;
     wait_for_gateway(&mut client_worker.0, client_addr).await;
@@ -13209,7 +13225,6 @@ async fn wait_for_release_worker_lease(
     .unwrap_or_else(|_| panic!("release worker did not receive lease for {shard_id:?}"))
 }
 
-#[cfg(unix)]
 fn start_worker_shuffle_process(
     working_dir: &Path,
     storage: &Path,
@@ -13217,6 +13232,7 @@ fn start_worker_shuffle_process(
     exchange_addr: std::net::SocketAddr,
     pki: &rockstream_test_support::pki::TestPki,
     worker_id: u64,
+    metrics_addr: Option<&str>,
 ) -> RunningGateway {
     let mut config = rockstream_types::config::NodeConfig::default();
     config.worker.exchange_bind_addr = Some(exchange_addr.to_string());
@@ -13228,7 +13244,8 @@ fn start_worker_shuffle_process(
     .unwrap();
 
     let tls = pki.worker_tls_config(worker_id);
-    let child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
         .current_dir(working_dir)
         .env("RUST_LOG", "off")
         .env_remove("ROCKSTREAM_CONFIG")
@@ -13249,7 +13266,11 @@ fn start_worker_shuffle_process(
             tls.key_path.as_ref().unwrap().to_str().unwrap(),
             "--internal-tls-ca-cert-path",
             tls.ca_cert_path.as_ref().unwrap().to_str().unwrap(),
-        ])
+        ]);
+    if let Some(metrics_addr) = metrics_addr {
+        command.args(["--metrics-addr", metrics_addr]);
+    }
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -13417,6 +13438,7 @@ async fn in_flight_internal_mtls_rotation_preserves_release_worker_stream() {
         worker_exchange_addr,
         &pki,
         3,
+        None,
     );
     wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
     let gen1_client_tls = pki.worker_tls_config_with_ca(1, pki.ca_cert_path.clone());

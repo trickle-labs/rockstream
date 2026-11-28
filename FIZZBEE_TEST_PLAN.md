@@ -1074,9 +1074,19 @@ checks active/pending promotion, and
 checks cache byte-accounting arithmetic, and
 `runtime/src/secrets.rs::expired_cache_entry_does_not_block_replacement_admission`
 verifies that an expired active payload releases its recorded bytes before a
-fresh token is admitted. These worker-local resource bounds add no M1–M7
-coordination transition; the formal models still do not represent cache bytes
-or token admission. This is partial #304 resource-bound evidence, not
+fresh token is admitted. The worker now publishes aggregate
+`worker_secret_cache_entries` and `worker_secret_cache_bytes` gauges without
+secret labels. `crates/rockstream-types/src/metrics.rs::worker_secret_cache_fill_metrics_aggregate_manager_replacements`
+asserts their exact aggregate output, and
+`crates/rockstream-cli/tests/oidc_release_process_tests.rs::delegated_worker_secret_rechecks_actor_scope_in_release_control_process`
+uses a standalone worker process to observe empty fill after denial, exact
+authorized entry/byte fill, and empty fill after periodic denial. This adds
+process-level visibility and refresh evidence without changing an M1–M7
+coordination transition. The runtime test
+`secrets.rs::entry_limit_accepts_exact_fill_and_rejects_overflow_without_eviction`
+asserts exact 1,024-entry admission, the full `RS-3601` overflow error, and
+preservation of the admitted cache entry. The formal models still do not represent cache bytes,
+token admission, or refresh timers. It remains partial #304 R4 evidence, not
 release-process cache-pressure, cancellation/expiry recovery, or complete
 secret-rotation qualification.
 
