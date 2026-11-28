@@ -577,4 +577,80 @@ mod tests {
             63 * MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES + exact_payload_bytes
         );
     }
+
+    #[tokio::test]
+    async fn entry_limit_accepts_exact_fill_and_rejects_overflow_without_eviction() {
+        let store = SecretStore::new(
+            None,
+            Arc::new(EnvKekProvider::from_passphrase("worker-entry-budget-kek")),
+        );
+        for name in ["admitted", "overflow"] {
+            store
+                .create_secret(
+                    0,
+                    name,
+                    SecretType::BearerToken,
+                    HashMap::from([("credential".to_owned(), name.to_owned())]),
+                    "test",
+                )
+                .await
+                .unwrap();
+        }
+        let workload_id = WorkloadId(17);
+        let admitted_token = store
+            .issue_worker_token(0, workload_id, "admitted", "worker-7", 60, "test")
+            .await
+            .unwrap();
+        let overflow_token = store
+            .issue_worker_token(0, workload_id, "overflow", "worker-7", 60, "test")
+            .await
+            .unwrap();
+        let manager = WorkerSecretManager::new("worker-7");
+        {
+            let mut cache = manager.cache.write();
+            for index in 0..MAX_WORKER_SECRET_TOKENS - 1 {
+                let filler_workload = WorkloadId(100 + index as u64);
+                let filler_name = format!("filler-{index}");
+                let key = (filler_workload, filler_name.clone());
+                cache.entries.insert(
+                    key.clone(),
+                    ResolvedSecret {
+                        workload_id: filler_workload,
+                        secret_name: filler_name.clone(),
+                        secret_type: SecretType::BearerToken,
+                        payload: HashMap::new(),
+                        token_id: filler_name,
+                        expires_at: admitted_token.expires_at,
+                    },
+                );
+                cache.entry_bytes.insert(key, 0);
+            }
+            manager.publish_fill(&cache);
+        }
+
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS - 1);
+        let admitted = manager
+            .resolve_token(&admitted_token, admitted_token.issued_at)
+            .unwrap();
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS);
+        assert!(manager
+            .get(workload_id, "admitted", admitted_token.issued_at)
+            .is_some_and(|secret| secret.token_id == admitted.token_id));
+
+        let error = match manager.resolve_token(&overflow_token, overflow_token.issued_at) {
+            Ok(_) => panic!("cache must reject the entry beyond its limit"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "[RS-3601] secret token cache is full. Next steps: remove unused secret bindings before retrying."
+        );
+        assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS);
+        assert!(manager
+            .get(workload_id, "overflow", overflow_token.issued_at)
+            .is_none());
+        assert!(manager
+            .get(workload_id, "admitted", admitted_token.issued_at)
+            .is_some_and(|secret| secret.token_id == admitted.token_id));
+    }
 }

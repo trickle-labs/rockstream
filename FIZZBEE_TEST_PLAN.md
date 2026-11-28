@@ -1075,7 +1075,10 @@ asserts their exact aggregate output, and
 uses a standalone worker process to observe empty fill after denial, exact
 authorized entry/byte fill, and empty fill after periodic denial. This adds
 process-level visibility and refresh evidence without changing an M1–M7
-coordination transition; the formal models still do not represent cache bytes,
+coordination transition. The runtime test
+`secrets.rs::entry_limit_accepts_exact_fill_and_rejects_overflow_without_eviction`
+asserts exact 1,024-entry admission, the full `RS-3601` overflow error, and
+preservation of the admitted cache entry. The formal models still do not represent cache bytes,
 token admission, or refresh timers. It remains partial #304 R4 evidence, not
 release-process cache-pressure, cancellation/expiry recovery, or complete
 secret-rotation qualification.
