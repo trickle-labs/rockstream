@@ -1046,10 +1046,17 @@ committed rotation response, and retries with the same client-visible
 rejected. It verifies the post-rotation checkpoint, redacted `SHOW SECRETS`,
 and complete results after gateway restart. The control-store
 `secret_rotation_reconciles_a_committed_audit_after_restart` test separately
-checks operation and audit recovery. Kafka source/sink runtime rotation remains
-unqualified and blocked: SQL `CREATE SINK` does not configure the experimental
-runtime adapter, and there is no supported release-process route for the
-multi-view sink case. The `test_secret_references_survive_store_reopen` regression in
+checks operation and audit recovery. The Docker release-process test
+`kafka_sasl_secret_rotation_preserves_multiview_checkpoints_and_other_consumers`
+now covers the SQL-wired Kafka source and sink path: two maintained views share
+a three-partition source, another consumer remains on an unaffected secret, and
+pending records cross two credential transitions. It compares complete view
+results and broker-read sink records through credential revocation, an
+idempotent lost-response retry, and gateway restarts; it also verifies durable
+`secret://` bindings and rotation-audit redaction. This closes the prior
+connector-route evidence gap, while #304's broader authorization, bounded-cache,
+cancellation/expiry, KEK, and compatibility criteria remain open. The
+`test_secret_references_survive_store_reopen` regression in
 `crates/rockstream-control/tests/secrets_lifecycle_tests.rs` verifies that a
 reopened store retains the reference and continues to reject secret deletion.
 The `sink_secret_reference_blocks_secret_drop_until_sink_drop` regression in
