@@ -8750,6 +8750,83 @@ async fn kafka_sasl_secret_rotation_preserves_multiview_checkpoints_and_other_co
 }
 
 #[tokio::test]
+async fn mtls_startup_rejects_missing_client_ca_before_listening() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("mtls-startup-storage");
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_gateway_process(
+        temp.path(),
+        &storage,
+        address,
+        &cert_path,
+        &key_path,
+        "mtls",
+        None,
+        "",
+        "",
+        "",
+    );
+    let status = match tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(_) => {
+            process.0.kill().unwrap();
+            process.0.wait().unwrap();
+            panic!("release gateway did not reject mTLS without a client CA");
+        }
+    };
+    assert_eq!(status.code(), Some(1));
+    let mut stderr = String::new();
+    process
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let correlation_id = stderr
+        .split("correlation_id=")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .expect("startup diagnostic correlation ID");
+    assert_eq!(correlation_id.len(), 36);
+    let normalized = stderr.replace(correlation_id, "<correlation_id>");
+    assert_eq!(
+        normalized.trim_end(),
+        "[RS-0002] config.invalid: Configuration error (detail=mTLS requires gateway TLS certificate, key, and client CA paths) (correlation_id=<correlation_id> context=detail=mTLS requires gateway TLS certificate, key, and client CA paths) next_steps: Check configuration file and CLI flags.\n  next steps: Configure gateway.tls.cert_path, key_path, and ca_cert_path."
+    );
+    assert!(
+        !storage.exists(),
+        "missing client CA created gateway storage"
+    );
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .expect("missing client CA left the gateway listener bound");
+    drop(listener);
+}
+
+#[tokio::test]
 async fn release_cli_rejects_mtls_without_gateway_tls_before_storage_or_listening() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
@@ -9078,19 +9155,28 @@ async fn mtls_certificate_rejections_run_in_release_process_and_audit_after_rest
         mtls_client_config(&ca_cert, &expired_cert, &expired_key),
     )
     .await;
-    assert!(expired_error.as_db_error().is_none());
+    assert_eq!(
+        expired_error.to_string(),
+        "error communicating with the server"
+    );
     let wrong_ca_error = mtls_connection_error(
         address.port(),
         mtls_client_config(&ca_cert, &wrong_ca_cert, &wrong_ca_key),
     )
     .await;
-    assert!(wrong_ca_error.as_db_error().is_none());
+    assert_eq!(
+        wrong_ca_error.to_string(),
+        "error communicating with the server"
+    );
     let future_client_error = mtls_connection_error(
         address.port(),
         mtls_client_config(&ca_cert, &future_client_cert, &future_client_key),
     )
     .await;
-    assert!(future_client_error.as_db_error().is_none());
+    assert_eq!(
+        future_client_error.to_string(),
+        "error communicating with the server"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     process.0.kill().unwrap();
