@@ -4999,6 +4999,41 @@ async fn service_principal_deletion_survives_release_process_restart() {
     .await;
     wait_for_gateway(&mut process.0, address).await;
     let mut management = wait_for_release_management_client(management_address, &pki).await;
+    let last_admin_request = DeleteSecurityPrincipalRequest {
+        protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+        principal_id: 1,
+        expected_revision: 1,
+        expected_grantor_revision: 1,
+        idempotency_key: "d6c81741-2c03-4da5-81db-f042385faefa".to_owned(),
+    };
+    let principals_before_rejection = management
+        .list_security_principals(ListSecurityPrincipalsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            page_size: 10,
+            page_token: String::new(),
+        })
+        .await
+        .expect("authenticated management administrator should list principals")
+        .into_inner();
+    let rejected = management
+        .delete_security_principal(last_admin_request.clone())
+        .await
+        .expect_err("deleting the last management administrator must fail");
+    assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        rejected.message(),
+        "principal deletion would remove the last management administrator"
+    );
+    let principals_after_rejection = management
+        .list_security_principals(ListSecurityPrincipalsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            page_size: 10,
+            page_token: String::new(),
+        })
+        .await
+        .expect("administrator should remain able to list principals after rejection")
+        .into_inner();
+    assert_eq!(principals_after_rejection, principals_before_rejection);
     let principal = SecurityPrincipal {
         format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
         id: PrincipalId(3),
@@ -5057,6 +5092,79 @@ async fn service_principal_deletion_survives_release_process_restart() {
     assert_eq!(
         catalog.get_security_principal(principal.id).await.unwrap(),
         Some(principal.clone())
+    );
+    assert!(catalog
+        .get_security_principal(PrincipalId(1))
+        .await
+        .unwrap()
+        .is_some());
+    let mut last_admin_audit: Vec<_> = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| {
+            record.correlation
+                == AuditCorrelation::Observed(last_admin_request.idempotency_key.clone())
+        })
+        .collect();
+    last_admin_audit.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    assert_eq!(last_admin_audit.len(), 2);
+    let fingerprint = match &last_admin_audit[1].after_state {
+        AuditField::Known(value) => value
+            .strip_prefix("request_sha256:")
+            .expect("delete start audit should bind the request fingerprint")
+            .to_owned(),
+        _ => panic!("delete start audit should record the request fingerprint"),
+    };
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint
+        .chars()
+        .all(|character| character.is_ascii_hexdigit()));
+    for record in &mut last_admin_audit {
+        assert!(record.timestamp_ms > 0);
+        record.timestamp_ms = 0;
+    }
+    assert_eq!(
+        last_admin_audit,
+        vec![
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!(
+                    "management-principal-delete-completion:{}",
+                    last_admin_request.idempotency_key
+                ),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationCompletion,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed(last_admin_request.idempotency_key.clone(),),
+                operation_id: AuditField::Known(last_admin_request.idempotency_key.clone()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::Known("rejected".to_owned()),
+            },
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!(
+                    "management-principal-delete-start:{}",
+                    last_admin_request.idempotency_key
+                ),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationStart,
+                outcome: SecurityAuditOutcome::Success,
+                correlation: AuditCorrelation::Observed(last_admin_request.idempotency_key.clone(),),
+                operation_id: AuditField::Known(last_admin_request.idempotency_key.clone()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::Known(format!("request_sha256:{fingerprint}")),
+            },
+        ]
     );
     drop(catalog);
 
