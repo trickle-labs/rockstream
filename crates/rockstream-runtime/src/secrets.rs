@@ -108,6 +108,19 @@ impl WorkerSecretManager {
         }
     }
 
+    fn publish_fill(&self, cache: &WorkerSecretCache) {
+        let entries = cache.len();
+        let bytes = cache.bytes_used();
+        let previous_entries = self.fill_level.swap(entries, Ordering::Relaxed);
+        let previous_bytes = self.fill_bytes.swap(bytes, Ordering::Relaxed);
+        rockstream_types::metrics::update_worker_secret_cache_fill(
+            previous_entries,
+            entries,
+            previous_bytes,
+            bytes,
+        );
+    }
+
     pub fn worker_identity(&self) -> &str {
         &self.worker_identity
     }
@@ -155,8 +168,7 @@ impl WorkerSecretManager {
         cache.pending.remove(&key);
         cache.entry_bytes.remove(&key);
         cache.pending_bytes.remove(&key);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         drop(cache);
         if !retry {
             self.refresh_targets.write().remove(&key);
@@ -194,8 +206,7 @@ impl WorkerSecretManager {
                 cache.entry_bytes.insert(key.clone(), bytes);
             }
         }
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         keys.len()
     }
 
@@ -278,8 +289,7 @@ impl WorkerSecretManager {
         let cache_key = (resolved.workload_id, resolved.secret_name.clone());
         let mut cache = self.cache.write();
         cache.remove_expired(now_secs);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         let active = cache.entries.contains_key(&cache_key);
         let pending = cache.pending.contains_key(&cache_key);
         if (!active && !pending && cache.len() >= MAX_WORKER_SECRET_TOKENS)
@@ -294,8 +304,7 @@ impl WorkerSecretManager {
             cache.entries.insert(cache_key.clone(), resolved.clone());
             cache.entry_bytes.insert(cache_key, payload_bytes);
         }
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         Ok(resolved)
     }
 
@@ -308,8 +317,7 @@ impl WorkerSecretManager {
     ) -> Option<ResolvedSecret> {
         let mut cache = self.cache.write();
         cache.remove_expired(now_secs);
-        self.fill_level.store(cache.len(), Ordering::Relaxed);
-        self.fill_bytes.store(cache.bytes_used(), Ordering::Relaxed);
+        self.publish_fill(&cache);
         cache
             .entries
             .get(&(workload_id, secret_name.to_owned()))
@@ -323,6 +331,17 @@ impl WorkerSecretManager {
     /// Return the serialized credential payload bytes retained by this worker.
     pub fn fill_bytes(&self) -> usize {
         self.fill_bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for WorkerSecretManager {
+    fn drop(&mut self) {
+        rockstream_types::metrics::update_worker_secret_cache_fill(
+            self.fill_level.load(Ordering::Relaxed),
+            0,
+            self.fill_bytes.load(Ordering::Relaxed),
+            0,
+        );
     }
 }
 
@@ -403,10 +422,7 @@ mod tests {
             cache
                 .entry_bytes
                 .insert(cache_key, MAX_WORKER_SECRET_CACHE_BYTES);
-            manager.fill_level.store(cache.len(), Ordering::Relaxed);
-            manager
-                .fill_bytes
-                .store(cache.bytes_used(), Ordering::Relaxed);
+            manager.publish_fill(&cache);
         }
 
         let resolved = manager.resolve_token(&token, token.issued_at).unwrap();
@@ -512,10 +528,7 @@ mod tests {
                 .entry_bytes
                 .insert(key, MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES);
         }
-        manager.fill_level.store(cache.len(), Ordering::Relaxed);
-        manager
-            .fill_bytes
-            .store(cache.bytes_used(), Ordering::Relaxed);
+        manager.publish_fill(&cache);
         assert_eq!(
             cache.bytes_used(),
             63 * MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES + old_payload_bytes
