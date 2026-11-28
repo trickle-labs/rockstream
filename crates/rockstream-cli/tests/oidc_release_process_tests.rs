@@ -13045,6 +13045,81 @@ async fn support_artifact_download_limit_holds_under_release_process_pressure() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn wrong_node_registration_fails_closed_when_audit_storage_is_unavailable() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let bucket = "release-worker-audit-outage";
+    let (minio_container, minio_port) = rockstream_test_support::minio::start_minio(bucket)
+        .await
+        .expect("MinIO is required for release-process audit-storage qualification");
+    let minio = Some((minio_port, bucket));
+    let temp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let storage = temp.path().join("control-storage");
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut control =
+        start_delegated_control_process(temp.path(), &storage, address, &pki, None, false, minio)
+            .await;
+    wait_for_gateway(&mut control.0, address).await;
+
+    let catalog =
+        DurableCatalogStore::recover(minio_runtime_object_store(minio_port, bucket), "gateway")
+            .await
+            .unwrap();
+    let principals_before = catalog.list_security_principals().await.unwrap();
+    let audit_before = catalog.list_security_audit_records().await.unwrap();
+    drop(catalog);
+
+    minio_container.stop().await.unwrap();
+    let worker_storage = temp.path().join("worker-storage");
+    let (worker, mut worker_task) = rockstream_runtime::start_worker_client_with_tls(
+        1,
+        &address.to_string(),
+        &worker_storage,
+        pki.mismatched_worker_tls_config(),
+    )
+    .await
+    .expect("mTLS worker should reach the release control endpoint");
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut worker_task).await {
+        result.expect("worker client task should exit after control rejects registration");
+    } else {
+        // The audit request may remain pending while the object store is down.
+        worker_task.abort();
+        let _ = worker_task.await;
+    }
+    assert_eq!(worker.worker_id(), None);
+    assert!(control.0.try_wait().unwrap().is_none());
+    control.0.kill().unwrap();
+    control.0.wait().unwrap();
+
+    minio_container.start().await.unwrap();
+    let minio_port = minio_container.get_host_port_ipv4(9000).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let recovered = loop {
+        match DurableCatalogStore::recover(
+            minio_runtime_object_store(minio_port, bucket),
+            "gateway",
+        )
+        .await
+        {
+            Ok(catalog) => break catalog,
+            Err(_error) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("MinIO did not recover its durable catalog: {error}"),
+        }
+    };
+    assert_eq!(
+        recovered.list_security_principals().await.unwrap(),
+        principals_before
+    );
+    assert_eq!(
+        recovered.list_security_audit_records().await.unwrap(),
+        audit_before
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn worker_peer_certificate_rejections_are_audited_by_release_process() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
