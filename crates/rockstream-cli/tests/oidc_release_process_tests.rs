@@ -8798,19 +8798,28 @@ async fn mtls_certificate_rejections_run_in_release_process_and_audit_after_rest
         mtls_client_config(&ca_cert, &expired_cert, &expired_key),
     )
     .await;
-    assert!(expired_error.as_db_error().is_none());
+    assert_eq!(
+        expired_error.to_string(),
+        "error communicating with the server"
+    );
     let wrong_ca_error = mtls_connection_error(
         address.port(),
         mtls_client_config(&ca_cert, &wrong_ca_cert, &wrong_ca_key),
     )
     .await;
-    assert!(wrong_ca_error.as_db_error().is_none());
+    assert_eq!(
+        wrong_ca_error.to_string(),
+        "error communicating with the server"
+    );
     let future_client_error = mtls_connection_error(
         address.port(),
         mtls_client_config(&ca_cert, &future_client_cert, &future_client_key),
     )
     .await;
-    assert!(future_client_error.as_db_error().is_none());
+    assert_eq!(
+        future_client_error.to_string(),
+        "error communicating with the server"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     process.0.kill().unwrap();
