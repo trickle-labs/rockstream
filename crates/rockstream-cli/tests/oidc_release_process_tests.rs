@@ -8454,6 +8454,67 @@ async fn kafka_sasl_secret_rotation_preserves_multiview_checkpoints_and_other_co
 }
 
 #[tokio::test]
+async fn release_cli_rejects_mtls_without_gateway_tls_before_storage_or_listening() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let working_dir = temp.path().join("mtls-startup");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    let storage = temp.path().join("gateway-storage");
+    let address = format!("127.0.0.1:{}", free_port());
+    let mut node_config = rockstream_types::config::NodeConfig::default();
+    node_config.auth.mode = "mtls".to_owned();
+    std::fs::write(
+        working_dir.join("rockstream.toml"),
+        toml::to_string(&node_config).unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .current_dir(&working_dir)
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env_remove("ROCKSTREAM_OBJECT_STORE_ENDPOINT")
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            &address,
+            "--auth",
+            "mtls",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let correlation_id = stderr
+        .split("correlation_id=")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .expect("startup diagnostic correlation id");
+    assert!(uuid::Uuid::parse_str(correlation_id).is_ok());
+    assert_eq!(
+        stderr.replace(correlation_id, "<correlation_id>"),
+        "[RS-0002] config.invalid: Configuration error (detail=mTLS requires gateway TLS certificate, key, and client CA paths) (correlation_id=<correlation_id> context=detail=mTLS requires gateway TLS certificate, key, and client CA paths) next_steps: Check configuration file and CLI flags.\n  next steps: Configure gateway.tls.cert_path, key_path, and ca_cert_path.\n"
+    );
+    assert!(
+        !storage.exists(),
+        "failed mTLS startup created gateway storage"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(&address).await.is_err(),
+        "failed mTLS startup opened a gateway listener"
+    );
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .expect("failed mTLS startup left the gateway address bound");
+    drop(listener);
+}
+
+#[tokio::test]
 async fn mtls_certificate_rejections_run_in_release_process_and_audit_after_restart() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
