@@ -56,6 +56,44 @@ fn test_structured_error_rendering_json_and_text() {
 }
 
 #[test]
+fn test_structured_error_redacts_secrets_from_exact_outputs() {
+    let message = "control rejected password=known-password and token=dXNlcjpwYXNz";
+    let redacted_message = "control rejected password=[REDACTED] and token=[REDACTED]";
+    let private_key =
+        "-----BEGIN PRIVATE KEY-----\nsynthetic-private-key-material\n-----END PRIVATE KEY-----";
+    let err = CliError::new(RS_0002, message, private_key);
+    let redacted_private_key = "[REDACTED_PRIVATE_KEY_MATERIAL]";
+    let correlation_id = err.occurrence.correlation_id.to_string();
+
+    let text = render_error(&err, OutputFormat::Text);
+    assert_eq!(
+        text.replace(&correlation_id, "<correlation_id>"),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={redacted_message}) (correlation_id=<correlation_id> context=detail={redacted_message}) next_steps: Check configuration file and CLI flags.\n  next steps: {redacted_private_key}"
+        )
+    );
+
+    let mut json: serde_json::Value =
+        serde_json::from_str(&render_error(&err, OutputFormat::Json)).expect("valid error JSON");
+    json["correlation_id"] = serde_json::Value::String("<correlation_id>".to_owned());
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "code": "RS-0002",
+            "message": redacted_message,
+            "retryable": false,
+            "next_steps": redacted_private_key,
+            "documentation_url": "https://rockstream.dev/docs/errors#RS-0002",
+            "correlation_id": "<correlation_id>",
+            "severity": "ERROR",
+            "sqlstate": "22023",
+            "retry_class": "NonRetryable",
+            "context": {"detail": redacted_message}
+        })
+    );
+}
+
+#[test]
 fn test_audit_tail_json_lines_streaming() {
     let event1 = AuditEvent::now("alice", "view.create", "orders_mv");
     let event2 = AuditEvent::now("bob", "workload.create", "etl_high");
