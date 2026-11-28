@@ -377,6 +377,49 @@ async fn wait_for_gateway(process: &mut Child, address: std::net::SocketAddr) {
     }
 }
 
+async fn read_worker_secret_cache_metrics(address: std::net::SocketAddr) -> Option<Vec<String>> {
+    let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    let body = response.split_once("\r\n\r\n")?.1;
+    let lines = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("worker_secret_cache_entries ")
+                || line.starts_with("worker_secret_cache_bytes ")
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    (lines.len() == 2).then_some(lines)
+}
+
+async fn wait_for_worker_secret_cache_metrics(
+    address: std::net::SocketAddr,
+    entries: u64,
+    bytes: u64,
+    timeout: Duration,
+) -> Result<(), tokio::time::error::Elapsed> {
+    let expected = vec![
+        format!("worker_secret_cache_entries {entries}"),
+        format!("worker_secret_cache_bytes {bytes}"),
+    ];
+    tokio::time::timeout(timeout, async move {
+        loop {
+            if read_worker_secret_cache_metrics(address).await.as_deref()
+                == Some(expected.as_slice())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+}
+
 async fn oidc_authentication_error(
     port: u16,
     token: &str,
@@ -3684,22 +3727,26 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         "",
     );
     wait_for_gateway(&mut gateway_process.0, gateway_address).await;
+    let worker_dir = temp.path().join("worker-process");
+    std::fs::create_dir_all(&worker_dir).unwrap();
     let worker_storage = temp.path().join("worker-storage");
-    let (worker, worker_handle) = rockstream_runtime::client::start_worker_client_with_tls(
-        1,
-        &address.to_string(),
+    let worker_exchange_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr_arg = worker_metrics_addr.to_string();
+    let mut worker_process = start_worker_shuffle_process(
+        &worker_dir,
         &worker_storage,
-        pki.worker_tls_config(1),
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while worker.worker_id().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        address,
+        worker_exchange_addr,
+        &pki,
+        1,
+        Some(&worker_metrics_addr_arg),
+    );
+    wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .unwrap();
 
     let mut request = DeploymentRequest {
         version: DEPLOYMENT_DESCRIPTOR_VERSION,
@@ -3761,10 +3808,6 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         .deploy_delegated(request.clone(), &assertion)
         .await
         .unwrap();
-    assert!(worker.leases().iter().any(|lease| worker
-        .get_deployment(request.workload_id, lease.shard_id)
-        .is_some()));
-
     let denial_record = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             catalog.refresh().await.unwrap();
@@ -3781,16 +3824,10 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release control process must deny delegated secret use without actor scope");
-    assert!(worker
-        .secret(
-            request.workload_id,
-            "kafka",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .is_none());
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .expect("denied release-process secret request must leave the worker cache empty");
+    assert!(worker_process.0.try_wait().unwrap().is_none());
     assert_eq!(
         catalog
             .get_security_principal(actor.id)
@@ -3861,7 +3898,8 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         scope: secret_scope.clone(),
     });
     drop(management);
-    worker_handle.abort();
+    worker_process.0.kill().unwrap();
+    worker_process.0.wait().unwrap();
     gateway_process.0.kill().unwrap();
     gateway_process.0.wait().unwrap();
     process.0.kill().unwrap();
@@ -3902,21 +3940,23 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         "",
     );
     wait_for_gateway(&mut gateway_process.0, gateway_address).await;
-    let (worker, worker_handle) = rockstream_runtime::client::start_worker_client_with_tls(
-        1,
-        &address.to_string(),
+    let worker_exchange_addr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let worker_metrics_addr_arg = worker_metrics_addr.to_string();
+    let mut worker_process = start_worker_shuffle_process(
+        &worker_dir,
         &worker_storage,
-        pki.worker_tls_config(1),
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while worker.worker_id().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+        address,
+        worker_exchange_addr,
+        &pki,
+        1,
+        Some(&worker_metrics_addr_arg),
+    );
+    wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
+        .await
+        .unwrap();
     let gateway = rockstream_runtime::data_plane::DataPlaneClient::new(address.to_string())
         .with_internal_tls(&pki.gateway_tls_config())
         .unwrap();
@@ -3951,24 +3991,22 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release control process must accept the updated actor revision");
-    let resolved = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(secret) = worker.secret(
-                request.workload_id,
-                "kafka",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            ) {
-                break secret;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let expected_secret_bytes = serde_json::to_vec(&std::collections::HashMap::from([(
+        "password".to_owned(),
+        "release-worker-secret".to_owned(),
+    )]))
+    .unwrap()
+    .len() as u64;
+    let resolved = wait_for_worker_secret_cache_metrics(
+        worker_metrics_addr,
+        1,
+        expected_secret_bytes,
+        Duration::from_secs(10),
+    )
     .await;
     if resolved.is_err() {
-        worker_handle.abort();
+        let _ = worker_process.0.kill();
+        let _ = worker_process.0.wait();
         gateway_process.0.kill().unwrap();
         gateway_process.0.wait().unwrap();
         process.0.kill().unwrap();
@@ -3983,21 +4021,12 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
             .unwrap();
         let records = recovered.list_security_audit_records().await.unwrap();
         panic!(
-            "worker secret refresh timed out; new records: {:?}",
+            "worker process secret cache did not fill; new records: {:?}",
             &records[audit_before.len()..]
         );
     }
-    let resolved = resolved.unwrap();
     let secret_received_at = Instant::now();
-    assert_eq!(resolved.workload_id, request.workload_id);
-    assert_eq!(resolved.secret_name, "kafka");
-    assert_eq!(
-        resolved.payload,
-        std::collections::HashMap::from([(
-            "password".to_owned(),
-            "release-worker-secret".to_owned(),
-        )])
-    );
+    assert!(worker_process.0.try_wait().unwrap().is_none());
 
     let mut management = wait_for_management_client(management_address, &pki).await;
     let revoke_operation_id = uuid::Uuid::new_v4().to_string();
@@ -4064,31 +4093,14 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     })
     .await
     .expect("release worker did not periodically reauthorize the revoked secret");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if worker
-                .secret(
-                    request.workload_id,
-                    "kafka",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .is_none()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("denied release-process refresh must remove the cached worker secret");
+    wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(35))
+        .await
+        .expect("denied release-process refresh must empty the worker process cache");
     assert!(
         secret_received_at.elapsed() < Duration::from_secs(60),
         "the token expired before the periodic refresh denial"
     );
-    assert_eq!(worker.worker_id(), Some(WorkerId(1)));
+    assert!(worker_process.0.try_wait().unwrap().is_none());
     let refresh_event_id = refresh_denial
         .event_id
         .strip_prefix("gateway-delegation:")
@@ -4117,7 +4129,8 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         }
     );
 
-    worker_handle.abort();
+    worker_process.0.kill().unwrap();
+    worker_process.0.wait().unwrap();
     gateway_process.0.kill().unwrap();
     gateway_process.0.wait().unwrap();
     process.0.kill().unwrap();
@@ -4999,6 +5012,41 @@ async fn service_principal_deletion_survives_release_process_restart() {
     .await;
     wait_for_gateway(&mut process.0, address).await;
     let mut management = wait_for_release_management_client(management_address, &pki).await;
+    let last_admin_request = DeleteSecurityPrincipalRequest {
+        protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+        principal_id: 1,
+        expected_revision: 1,
+        expected_grantor_revision: 1,
+        idempotency_key: "d6c81741-2c03-4da5-81db-f042385faefa".to_owned(),
+    };
+    let principals_before_rejection = management
+        .list_security_principals(ListSecurityPrincipalsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            page_size: 10,
+            page_token: String::new(),
+        })
+        .await
+        .expect("authenticated management administrator should list principals")
+        .into_inner();
+    let rejected = management
+        .delete_security_principal(last_admin_request.clone())
+        .await
+        .expect_err("deleting the last management administrator must fail");
+    assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        rejected.message(),
+        "principal deletion would remove the last management administrator"
+    );
+    let principals_after_rejection = management
+        .list_security_principals(ListSecurityPrincipalsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            page_size: 10,
+            page_token: String::new(),
+        })
+        .await
+        .expect("administrator should remain able to list principals after rejection")
+        .into_inner();
+    assert_eq!(principals_after_rejection, principals_before_rejection);
     let principal = SecurityPrincipal {
         format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
         id: PrincipalId(3),
@@ -5057,6 +5105,79 @@ async fn service_principal_deletion_survives_release_process_restart() {
     assert_eq!(
         catalog.get_security_principal(principal.id).await.unwrap(),
         Some(principal.clone())
+    );
+    assert!(catalog
+        .get_security_principal(PrincipalId(1))
+        .await
+        .unwrap()
+        .is_some());
+    let mut last_admin_audit: Vec<_> = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| {
+            record.correlation
+                == AuditCorrelation::Observed(last_admin_request.idempotency_key.clone())
+        })
+        .collect();
+    last_admin_audit.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    assert_eq!(last_admin_audit.len(), 2);
+    let fingerprint = match &last_admin_audit[1].after_state {
+        AuditField::Known(value) => value
+            .strip_prefix("request_sha256:")
+            .expect("delete start audit should bind the request fingerprint")
+            .to_owned(),
+        _ => panic!("delete start audit should record the request fingerprint"),
+    };
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint
+        .chars()
+        .all(|character| character.is_ascii_hexdigit()));
+    for record in &mut last_admin_audit {
+        assert!(record.timestamp_ms > 0);
+        record.timestamp_ms = 0;
+    }
+    assert_eq!(
+        last_admin_audit,
+        vec![
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!(
+                    "management-principal-delete-completion:{}",
+                    last_admin_request.idempotency_key
+                ),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationCompletion,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed(last_admin_request.idempotency_key.clone(),),
+                operation_id: AuditField::Known(last_admin_request.idempotency_key.clone()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::Known("rejected".to_owned()),
+            },
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!(
+                    "management-principal-delete-start:{}",
+                    last_admin_request.idempotency_key
+                ),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationStart,
+                outcome: SecurityAuditOutcome::Success,
+                correlation: AuditCorrelation::Observed(last_admin_request.idempotency_key.clone(),),
+                operation_id: AuditField::Known(last_admin_request.idempotency_key.clone()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::Known(format!("request_sha256:{fingerprint}")),
+            },
+        ]
     );
     drop(catalog);
 
@@ -5196,6 +5317,181 @@ async fn service_principal_deletion_survives_release_process_restart() {
         .collect();
     audit_after_retry.sort_by(|left, right| left.event_id.cmp(&right.event_id));
     assert_eq!(audit_after_retry, audit_after_delete);
+}
+
+#[tokio::test]
+async fn last_management_administrator_grant_removal_is_rejected_across_release_restart() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("control-storage");
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut management = wait_for_release_management_client(management_address, &pki).await;
+    let operation_id = "00000000-0000-4000-8000-000000000125";
+    let response = management
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: 1,
+            expected_revision: 1,
+            expected_grantor_revision: 1,
+            idempotency_key: operation_id.to_owned(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .expect("release process should return the rejected grant operation")
+        .into_inner();
+    assert_eq!(
+        response.protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    let mut operation = response.operation.expect("failed grant operation");
+    assert!(chrono::DateTime::parse_from_rfc3339(&operation.started_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&operation.updated_at).is_ok());
+    let returned_operation = operation.clone();
+    operation.started_at = "<timestamp>".to_owned();
+    operation.updated_at = "<timestamp>".to_owned();
+    assert_eq!(
+        operation,
+        ManagementWireOperation {
+            operation_id: operation_id.to_owned(),
+            kind: "security_principal_grants".to_owned(),
+            state: "failed".to_owned(),
+            started_at: "<timestamp>".to_owned(),
+            updated_at: "<timestamp>".to_owned(),
+            progress: "100%".to_owned(),
+            phase: "security_policy_rejected".to_owned(),
+            error_code: String::new(),
+            next_steps: vec![
+                "Review current authority and principal revisions before submitting a new mutation."
+                    .to_owned()
+            ],
+            source_version: format!("operation-record:{MANAGEMENT_OPERATION_RECORD_VERSION}"),
+            result_json: r#"{"reason":"RS-2401: grant mutation would remove the last mTLS management administrator","status":"failed"}"#.to_owned(),
+        }
+    );
+    drop(management);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    drop(process);
+
+    let store = rockstream_storage::build_runtime_object_store(
+        &storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let catalog = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog
+            .get_security_principal(PrincipalId(1))
+            .await
+            .unwrap(),
+        Some(mtls_principal_with_fingerprint(certificate_sha256(
+            &pki.cli_cert_path
+        )))
+    );
+    let mut audit_records: Vec<_> = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.correlation == AuditCorrelation::Observed(operation_id.to_owned()))
+        .collect();
+    audit_records.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    assert_eq!(audit_records.len(), 2);
+    for record in &mut audit_records {
+        assert!(record.timestamp_ms > 0);
+        record.timestamp_ms = 0;
+    }
+    assert_eq!(
+        audit_records,
+        vec![
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!("management-security-grants-completion:{operation_id}"),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationCompletion,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed(operation_id.to_owned()),
+                operation_id: AuditField::Known(operation_id.to_owned()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            },
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: format!("management-security-grants-start:{operation_id}"),
+                timestamp_ms: 0,
+                actor: AuditIdentity::Verified("principal:1".to_owned()),
+                target: AuditField::Known("principal:1".to_owned()),
+                scope: AuditField::Known("cluster".to_owned()),
+                action: SecurityAuditClass::AdminOperationStart,
+                outcome: SecurityAuditOutcome::Success,
+                correlation: AuditCorrelation::Observed(operation_id.to_owned()),
+                operation_id: AuditField::Known(operation_id.to_owned()),
+                policy_revision: AuditField::Known(1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            },
+        ]
+    );
+    drop(catalog);
+
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut management = wait_for_release_management_client(management_address, &pki).await;
+    assert_eq!(
+        management
+            .get_operation(GetOperationRequest {
+                protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+                operation_id: operation_id.to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .operation
+            .unwrap(),
+        returned_operation
+    );
+    drop(management);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
 }
 
 #[tokio::test]
@@ -8527,6 +8823,67 @@ async fn mtls_startup_rejects_missing_client_ca_before_listening() {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .expect("missing client CA left the gateway listener bound");
+    drop(listener);
+}
+
+#[tokio::test]
+async fn release_cli_rejects_mtls_without_gateway_tls_before_storage_or_listening() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let working_dir = temp.path().join("mtls-startup");
+    std::fs::create_dir_all(&working_dir).unwrap();
+    let storage = temp.path().join("gateway-storage");
+    let address = format!("127.0.0.1:{}", free_port());
+    let mut node_config = rockstream_types::config::NodeConfig::default();
+    node_config.auth.mode = "mtls".to_owned();
+    std::fs::write(
+        working_dir.join("rockstream.toml"),
+        toml::to_string(&node_config).unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .current_dir(&working_dir)
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env_remove("ROCKSTREAM_OBJECT_STORE_ENDPOINT")
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            &address,
+            "--auth",
+            "mtls",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let correlation_id = stderr
+        .split("correlation_id=")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .expect("startup diagnostic correlation id");
+    assert!(uuid::Uuid::parse_str(correlation_id).is_ok());
+    assert_eq!(
+        stderr.replace(correlation_id, "<correlation_id>"),
+        "[RS-0002] config.invalid: Configuration error (detail=mTLS requires gateway TLS certificate, key, and client CA paths) (correlation_id=<correlation_id> context=detail=mTLS requires gateway TLS certificate, key, and client CA paths) next_steps: Check configuration file and CLI flags.\n  next steps: Configure gateway.tls.cert_path, key_path, and ca_cert_path.\n"
+    );
+    assert!(
+        !storage.exists(),
+        "failed mTLS startup created gateway storage"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(&address).await.is_err(),
+        "failed mTLS startup opened a gateway listener"
+    );
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .expect("failed mTLS startup left the gateway address bound");
     drop(listener);
 }
 
@@ -12813,6 +13170,7 @@ async fn worker_peer_certificate_rejections_are_audited_by_release_process() {
         exchange_addr,
         &pki,
         3,
+        None,
     );
     wait_for_gateway(&mut worker.0, exchange_addr).await;
     let audit_path = storage.join("audit.jsonl");
@@ -13056,6 +13414,7 @@ async fn worker_shuffle_mtls_rollover_preserves_release_process_stream() {
         server_addr,
         &pki,
         3,
+        None,
     );
     let mut client_worker = start_worker_shuffle_process(
         &client_dir,
@@ -13064,6 +13423,7 @@ async fn worker_shuffle_mtls_rollover_preserves_release_process_stream() {
         client_addr,
         &pki,
         4,
+        None,
     );
     wait_for_gateway(&mut server.0, server_addr).await;
     wait_for_gateway(&mut client_worker.0, client_addr).await;
@@ -13295,7 +13655,6 @@ async fn wait_for_release_worker_lease(
     .unwrap_or_else(|_| panic!("release worker did not receive lease for {shard_id:?}"))
 }
 
-#[cfg(unix)]
 fn start_worker_shuffle_process(
     working_dir: &Path,
     storage: &Path,
@@ -13303,6 +13662,7 @@ fn start_worker_shuffle_process(
     exchange_addr: std::net::SocketAddr,
     pki: &rockstream_test_support::pki::TestPki,
     worker_id: u64,
+    metrics_addr: Option<&str>,
 ) -> RunningGateway {
     let mut config = rockstream_types::config::NodeConfig::default();
     config.worker.exchange_bind_addr = Some(exchange_addr.to_string());
@@ -13314,7 +13674,8 @@ fn start_worker_shuffle_process(
     .unwrap();
 
     let tls = pki.worker_tls_config(worker_id);
-    let child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
         .current_dir(working_dir)
         .env("RUST_LOG", "off")
         .env_remove("ROCKSTREAM_CONFIG")
@@ -13335,7 +13696,11 @@ fn start_worker_shuffle_process(
             tls.key_path.as_ref().unwrap().to_str().unwrap(),
             "--internal-tls-ca-cert-path",
             tls.ca_cert_path.as_ref().unwrap().to_str().unwrap(),
-        ])
+        ]);
+    if let Some(metrics_addr) = metrics_addr {
+        command.args(["--metrics-addr", metrics_addr]);
+    }
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -13503,6 +13868,7 @@ async fn in_flight_internal_mtls_rotation_preserves_release_worker_stream() {
         worker_exchange_addr,
         &pki,
         3,
+        None,
     );
     wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
     let gen1_client_tls = pki.worker_tls_config_with_ca(1, pki.ca_cert_path.clone());

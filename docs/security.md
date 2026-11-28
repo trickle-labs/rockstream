@@ -130,6 +130,8 @@ pending tokens. The worker manager exposes item and byte fill through
 `fill_level()` and `fill_bytes()`. Tokens over the per-token limit are rejected
 before decryption; a cache-capacity rejection leaves the previously admitted
 token unchanged, and every token still expires by its signed deadline.
+The worker `/metrics` endpoint exposes aggregate `worker_secret_cache_entries`
+and `worker_secret_cache_bytes` gauges without secret labels.
 
 Connector SQL continues to accept `secret = '<name>'`; newly persisted source
 and sink metadata uses the canonical `secret://<name>` reference. A role preset

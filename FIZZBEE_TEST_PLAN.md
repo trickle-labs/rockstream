@@ -1046,10 +1046,17 @@ committed rotation response, and retries with the same client-visible
 rejected. It verifies the post-rotation checkpoint, redacted `SHOW SECRETS`,
 and complete results after gateway restart. The control-store
 `secret_rotation_reconciles_a_committed_audit_after_restart` test separately
-checks operation and audit recovery. Kafka source/sink runtime rotation remains
-unqualified and blocked: SQL `CREATE SINK` does not configure the experimental
-runtime adapter, and there is no supported release-process route for the
-multi-view sink case. The `test_secret_references_survive_store_reopen` regression in
+checks operation and audit recovery. The Docker release-process test
+`kafka_sasl_secret_rotation_preserves_multiview_checkpoints_and_other_consumers`
+now covers the SQL-wired Kafka source and sink path: two maintained views share
+a three-partition source, another consumer remains on an unaffected secret, and
+pending records cross two credential transitions. It compares complete view
+results and broker-read sink records through credential revocation, an
+idempotent lost-response retry, and gateway restarts; it also verifies durable
+`secret://` bindings and rotation-audit redaction. This closes the prior
+connector-route evidence gap, while #304's broader authorization, bounded-cache,
+cancellation/expiry, KEK, and compatibility criteria remain open. The
+`test_secret_references_survive_store_reopen` regression in
 `crates/rockstream-control/tests/secrets_lifecycle_tests.rs` verifies that a
 reopened store retains the reference and continues to reject secret deletion.
 The `sink_secret_reference_blocks_secret_drop_until_sink_drop` regression in
@@ -1067,9 +1074,19 @@ checks active/pending promotion, and
 checks cache byte-accounting arithmetic, and
 `runtime/src/secrets.rs::expired_cache_entry_does_not_block_replacement_admission`
 verifies that an expired active payload releases its recorded bytes before a
-fresh token is admitted. These worker-local resource bounds add no M1–M7
-coordination transition; the formal models still do not represent cache bytes
-or token admission. This is partial #304 resource-bound evidence, not
+fresh token is admitted. The worker now publishes aggregate
+`worker_secret_cache_entries` and `worker_secret_cache_bytes` gauges without
+secret labels. `crates/rockstream-types/src/metrics.rs::worker_secret_cache_fill_metrics_aggregate_manager_replacements`
+asserts their exact aggregate output, and
+`crates/rockstream-cli/tests/oidc_release_process_tests.rs::delegated_worker_secret_rechecks_actor_scope_in_release_control_process`
+uses a standalone worker process to observe empty fill after denial, exact
+authorized entry/byte fill, and empty fill after periodic denial. This adds
+process-level visibility and refresh evidence without changing an M1–M7
+coordination transition. The runtime test
+`secrets.rs::entry_limit_accepts_exact_fill_and_rejects_overflow_without_eviction`
+asserts exact 1,024-entry admission, the full `RS-3601` overflow error, and
+preservation of the admitted cache entry. The formal models still do not represent cache bytes,
+token admission, or refresh timers. It remains partial #304 R4 evidence, not
 release-process cache-pressure, cancellation/expiry recovery, or complete
 secret-rotation qualification.
 
