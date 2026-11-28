@@ -1347,6 +1347,36 @@ mod tests {
             .expect("append task must still be waiting");
         assert!(append.await.unwrap().is_ok());
         assert_eq!(metric_lines(), expected_lines(0));
+
+        let failed_append = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .append_security_audit(ExchangeRegistry::node_identity_rejection(
+                        AuditIdentity::Unknown,
+                        AuditField::Unknown,
+                    ))
+                    .await
+            }
+        });
+        let Some(WorkerMessage::ReportSecurityAudit { request_id, .. }) = receiver.recv().await
+        else {
+            panic!("failed security audit transport did not receive the request");
+        };
+        remove_security_audit_waiter(&waiters, &request_id, 1)
+            .expect("failed append must have a registered waiter")
+            .send(false)
+            .expect("append task must still be waiting");
+        let error = failed_append.await.unwrap().unwrap_err();
+        assert_eq!(
+            (error.code(), error.message()),
+            (
+                tonic::Code::Unavailable,
+                "RS-0003: required security audit append failed"
+            )
+        );
+        assert_eq!(metric_lines(), expected_lines(0));
+        assert!(waiters.lock().is_empty());
         rockstream_types::metrics::reset_all();
     }
 
