@@ -2461,6 +2461,210 @@ async fn management_rejects_stale_grantor_revision_by_release_process() {
 }
 
 #[tokio::test]
+async fn concurrent_grant_updates_commit_one_revision_and_recover_exact_operations() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("control-storage");
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let target = SecurityPrincipal {
+        format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+        id: PrincipalId(2),
+        display_name: "Concurrent grant target".to_owned(),
+        enabled: true,
+        revision: 1,
+        login_methods: vec![LoginMethod::Service {
+            service_id: "concurrent-grant-target".to_owned(),
+        }],
+        preset_grants: vec![ScopedPresetGrant {
+            preset: PermissionPreset::Builder,
+            scope: PolicyScope::Cluster,
+        }],
+        scoped_grants: Vec::new(),
+    };
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        true,
+        Some(target.clone()),
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut first_client = wait_for_management_client(management_address, &pki).await;
+    let mut second_client = wait_for_management_client(management_address, &pki).await;
+    let grant_a = ScopedPresetGrant {
+        preset: PermissionPreset::DataReader,
+        scope: PolicyScope::Namespace {
+            namespace: "sales".to_owned(),
+        },
+    };
+    let grant_b = ScopedPresetGrant {
+        preset: PermissionPreset::Builder,
+        scope: PolicyScope::Namespace {
+            namespace: "inventory".to_owned(),
+        },
+    };
+    let operation_a_id = uuid::Uuid::new_v4().to_string();
+    let operation_b_id = uuid::Uuid::new_v4().to_string();
+    let request_for =
+        |operation_id: &str, grant: &ScopedPresetGrant| SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: target.id.0,
+            expected_revision: target.revision,
+            expected_grantor_revision: 1,
+            idempotency_key: operation_id.to_owned(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: serde_json::to_value(&grant.preset)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                scope_json: serde_json::to_string(&grant.scope).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        };
+    let (result_a, result_b) = tokio::join!(
+        first_client.set_security_principal_grants(request_for(&operation_a_id, &grant_a)),
+        second_client.set_security_principal_grants(request_for(&operation_b_id, &grant_b)),
+    );
+    let operation_a = result_a.unwrap().into_inner().operation.unwrap();
+    let operation_b = result_b.unwrap().into_inner().operation.unwrap();
+    assert_eq!(operation_a.operation_id, operation_a_id);
+    assert_eq!(operation_b.operation_id, operation_b_id);
+    let (success, failure, winning_grant) =
+        match (operation_a.state.as_str(), operation_b.state.as_str()) {
+            ("succeeded", "failed") => (&operation_a, &operation_b, &grant_a),
+            ("failed", "succeeded") => (&operation_b, &operation_a, &grant_b),
+            states => panic!("concurrent reviewed grant updates returned {states:?}"),
+        };
+    assert_eq!(success.phase, "security_policy_committed");
+    assert_eq!(failure.phase, "security_policy_rejected");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&failure.result_json).unwrap(),
+        serde_json::json!({
+            "status": "failed",
+            "reason": "RS-2008: security principal revision changed from 1 to 2; review the current grants"
+        })
+    );
+    let expected_effective_permissions = winning_grant
+        .preset
+        .actions()
+        .iter()
+        .map(|action| {
+            serde_json::json!({
+                "action": serde_json::to_value(action).unwrap(),
+                "scope": serde_json::to_value(&winning_grant.scope).unwrap(),
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&success.result_json).unwrap(),
+        serde_json::json!({
+            "principal_id": target.id.0,
+            "revision": 2,
+            "preset_grants": [{
+                "preset": serde_json::to_value(&winning_grant.preset).unwrap(),
+                "scope": serde_json::to_value(&winning_grant.scope).unwrap(),
+            }],
+            "scoped_grants": [],
+            "effective_permissions": expected_effective_permissions,
+        })
+    );
+
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    let recovered_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let recovered_management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    process = start_control_process(
+        temp.path(),
+        &storage,
+        recovered_address,
+        recovered_management_address,
+        &pki,
+        None,
+        true,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, recovered_address).await;
+    let mut recovered_client = wait_for_management_client(recovered_management_address, &pki).await;
+    for expected in [&operation_a, &operation_b] {
+        let actual = recovered_client
+            .get_operation(GetOperationRequest {
+                protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+                operation_id: expected.operation_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .operation
+            .unwrap();
+        assert_eq!(&actual, expected);
+    }
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+
+    let store = rockstream_storage::build_runtime_object_store(
+        &storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let catalog = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    let mut expected_target = target.clone();
+    expected_target.revision = 2;
+    expected_target.preset_grants = vec![winning_grant.clone()];
+    assert_eq!(
+        catalog
+            .get_security_principal(PrincipalId(2))
+            .await
+            .unwrap()
+            .unwrap(),
+        expected_target
+    );
+    let audit = catalog.list_security_audit_records().await.unwrap();
+    let successful_change = audit
+        .iter()
+        .find(|record| {
+            record.event_id == format!("management-security-grants:{}", success.operation_id)
+        })
+        .unwrap();
+    assert_eq!(successful_change.action, SecurityAuditClass::GrantChange);
+    assert_eq!(successful_change.outcome, SecurityAuditOutcome::Success);
+    assert_eq!(
+        successful_change.correlation,
+        AuditCorrelation::Observed(success.operation_id.clone())
+    );
+    let failed_completion = audit
+        .iter()
+        .find(|record| {
+            record.event_id
+                == format!(
+                    "management-security-grants-completion:{}",
+                    failure.operation_id
+                )
+        })
+        .unwrap();
+    assert_eq!(
+        failed_completion.action,
+        SecurityAuditClass::AdminOperationCompletion
+    );
+    assert_eq!(failed_completion.outcome, SecurityAuditOutcome::Failure);
+    assert_eq!(
+        failed_completion.correlation,
+        AuditCorrelation::Observed(failure.operation_id.clone())
+    );
+}
+
+#[tokio::test]
 async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_response_in_release_process(
 ) {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
