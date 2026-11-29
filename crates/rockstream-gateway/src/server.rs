@@ -12086,11 +12086,10 @@ impl GatewayHandler {
                         );
                         let credentials = match self.kafka_sink_credentials(&entry).await {
                             Ok(credentials) => credentials,
-                            Err(error) => {
-                                return Ok(vec![create_sink_error_response(format!(
-                                    "[RS-4008] sink.kafka_connect_failed: failed to resolve credentials for Kafka sink '{}': {error}. Next steps: verify the secret type, scope, and SASL transport.",
-                                    parsed.name,
-                                ))]);
+                            Err(_) => {
+                                return Ok(vec![create_sink_error_response(
+                                    "[RS-4008] sink.kafka_connect_failed: unable to resolve Kafka sink credentials. Next steps: verify the secret type, scope, and SASL transport.".to_owned(),
+                                )]);
                             }
                         };
                         let kafka_sink_result = match credentials {
@@ -12114,11 +12113,10 @@ impl GatewayHandler {
                         };
                         let kafka_sink = match kafka_sink_result {
                             Ok(sink) => sink,
-                            Err(error) => {
-                                return Ok(vec![create_sink_error_response(format!(
-                                    "[RS-4008] sink.kafka_connect_failed: failed to connect Kafka sink '{}' to '{}': {error}. Next steps: verify Kafka broker reachability, topic configuration, and secret credentials.",
-                                    parsed.name, entry.path,
-                                ))]);
+                            Err(_) => {
+                                return Ok(vec![create_sink_error_response(
+                                    "[RS-4008] sink.kafka_connect_failed: Kafka sink connection failed. Next steps: verify broker reachability, topic configuration, and secret credentials.".to_owned(),
+                                )]);
                             }
                         };
                         let mut view_sink = rockstream_ops::kafka_sink::KafkaViewSink::new(
@@ -12130,11 +12128,10 @@ impl GatewayHandler {
                         if let Some(max_bytes) = entry.parquet_row_group_bytes {
                             view_sink = view_sink.with_max_envelope_bytes(max_bytes as usize);
                         }
-                        if let Err(err) = view_sink.drain_all().await {
-                            return Ok(vec![create_sink_error_response(format!(
-                                "[RS-4008] sink.kafka_delivery_failed: initial snapshot delivery for Kafka sink '{}' failed: {err}. Next steps: verify Kafka topic '{}' exists and broker is healthy.",
-                                parsed.name, entry.catalog
-                            ))]);
+                        if view_sink.drain_all().await.is_err() {
+                            return Ok(vec![create_sink_error_response(
+                                "[RS-4008] sink.kafka_delivery_failed: initial snapshot delivery failed. Next steps: verify the Kafka topic and broker health.".to_owned(),
+                            )]);
                         }
                         self.kafka_sinks.insert(
                             parsed.name.clone(),
@@ -23304,14 +23301,14 @@ fn parse_create_sink_options(
         }
         let eq_idx = find_top_level_equals(&part).ok_or_else(|| {
             format!(
-                "[RS-4007] CREATE SINK option '{part}' must use key=value syntax. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] CREATE SINK option must use key=value syntax. Next steps: {CREATE_SINK_NEXT_STEPS}"
             )
         })?;
         let key = part[..eq_idx].trim().to_lowercase();
         let raw_value = part[eq_idx + 1..].trim();
         if key.is_empty() || raw_value.is_empty() {
             return Err(format!(
-                "[RS-4007] CREATE SINK option '{part}' is malformed. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] CREATE SINK option is malformed. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         let value = parse_create_sink_option_value(raw_value)?;
@@ -23325,7 +23322,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
     if trimmed.to_uppercase().starts_with("ARRAY[") {
         if !trimmed.ends_with(']') {
             return Err(format!(
-                "[RS-4007] malformed ARRAY value '{trimmed}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] malformed ARRAY value. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         let inner = &trimmed[6..trimmed.len() - 1];
@@ -23342,7 +23339,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
                     continue;
                 }
                 return Err(format!(
-                    "[RS-4007] malformed ARRAY item '{item}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                    "[RS-4007] malformed ARRAY item. Next steps: {CREATE_SINK_NEXT_STEPS}"
                 ));
             }
             values.push(item.trim_matches('"').to_string());
@@ -23354,7 +23351,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
         let (value, consumed) = parse_sql_single_quoted_string(trimmed)?;
         if !trimmed[consumed..].trim().is_empty() {
             return Err(format!(
-                "[RS-4007] malformed string literal '{trimmed}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] malformed string literal. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         return Ok(CreateSinkOptionValue::String(value));
@@ -23903,14 +23900,14 @@ fn validate_typed_source_options(
         if let Some(policy) = options.get("snapshot_policy") {
             if !matches!(policy.as_str(), "initial" | "never" | "always") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'snapshot_policy' must be initial|never|always; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'snapshot_policy' must be initial|never|always. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
         if let Some(policy) = options.get("schema_policy") {
             if !matches!(policy.as_str(), "strict" | "evolve" | "error") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
@@ -23933,14 +23930,14 @@ fn validate_typed_source_options(
         if let Some(policy) = options.get("offset_policy") {
             if !matches!(policy.as_str(), "earliest" | "latest") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'offset_policy' must be earliest|latest; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'offset_policy' must be earliest|latest. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
         if let Some(policy) = options.get("schema_policy") {
             if !matches!(policy.as_str(), "strict" | "evolve" | "error") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
