@@ -5864,6 +5864,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_administrator_deletions_cannot_remove_both_administrators() {
+        let security_catalog = test_security_catalog().await;
+        let service = ManagementService::new(
+            TopologyCatalog::new(),
+            ShardManager::new(),
+            ManagementOperationStore::new(Arc::new(InMemory::new())),
+            NodeConfig::default(),
+        )
+        .with_security_catalog(security_catalog.clone());
+        let promoted = <ManagementService as v1::management_service_server::ManagementService>::set_security_principal_grants(
+            &service,
+            authenticated_request(v1::SetSecurityPrincipalGrantsRequest {
+                protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+                principal_id: 2,
+                expected_revision: 1,
+                expected_grantor_revision: 1,
+                idempotency_key: "9d7481f5-f529-4a36-b09f-6de39c8fd56a".to_owned(),
+                preset_grants: vec![
+                    v1::SecurityPresetGrant {
+                        preset: "administrator".to_owned(),
+                        scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+                    },
+                    v1::SecurityPresetGrant {
+                        preset: "operator".to_owned(),
+                        scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+                    },
+                ],
+                scoped_grants: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            promoted.protocol_version,
+            rockstream_management_proto::PROTOCOL_VERSION
+        );
+        assert_eq!(promoted.operation.unwrap().state, "succeeded");
+
+        let second_admin = SecurityPrincipal {
+            format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+            id: PrincipalId(2),
+            display_name: "management-test-operator-only".to_owned(),
+            enabled: true,
+            revision: 2,
+            login_methods: vec![LoginMethod::Mtls {
+                certificate_sha256: [8; 32],
+            }],
+            preset_grants: vec![
+                ScopedPresetGrant {
+                    preset: PermissionPreset::Administrator,
+                    scope: PolicyScope::Cluster,
+                },
+                ScopedPresetGrant {
+                    preset: PermissionPreset::Operator,
+                    scope: PolicyScope::Cluster,
+                },
+            ],
+            scoped_grants: Vec::new(),
+        };
+        assert_eq!(
+            security_catalog
+                .get_security_principal(PrincipalId(2))
+                .await
+                .unwrap(),
+            Some(second_admin.clone())
+        );
+        let first_admin = security_catalog
+            .get_security_principal(PrincipalId(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let as_second_admin = |body| {
+            let mut request = Request::new(body);
+            request.extensions_mut().insert(ManagementConnectionInfo {
+                certificate_sha256: [8; 32],
+                principal_id: PrincipalId(2),
+                closed: Arc::new(AtomicBool::new(false)),
+            });
+            request
+        };
+        let delete_first = v1::DeleteSecurityPrincipalRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: 1,
+            expected_revision: 1,
+            expected_grantor_revision: 2,
+            idempotency_key: "a066ad15-2bf6-4ad7-81af-b78cc30263e0".to_owned(),
+        };
+        let delete_second = v1::DeleteSecurityPrincipalRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: 2,
+            expected_revision: 2,
+            expected_grantor_revision: 1,
+            idempotency_key: "d7a6409a-7770-4ef2-b60d-92c6226fda6a".to_owned(),
+        };
+        let (first, second) = tokio::join!(
+            <ManagementService as v1::management_service_server::ManagementService>::delete_security_principal(
+                &service,
+                as_second_admin(delete_first),
+            ),
+            <ManagementService as v1::management_service_server::ManagementService>::delete_security_principal(
+                &service,
+                authenticated_request(delete_second),
+            ),
+        );
+
+        let (deleted, rejected, survivor) = match (first, second) {
+            (Ok(deleted), Err(rejected)) => (deleted.into_inner(), rejected, second_admin),
+            (Err(rejected), Ok(deleted)) => (deleted.into_inner(), rejected, first_admin),
+            _ => panic!("exactly one concurrent administrator deletion must succeed"),
+        };
+        let deleted_revision = match deleted.principal_id {
+            1 => 2,
+            2 => 3,
+            _ => panic!("only the two concurrent administrators may be deleted"),
+        };
+        assert_eq!(
+            deleted.protocol_version,
+            rockstream_management_proto::PROTOCOL_VERSION
+        );
+        assert_eq!(deleted.deleted_revision, deleted_revision);
+        assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
+        assert!(matches!(
+            (rejected.code(), rejected.message()),
+            (
+                tonic::Code::FailedPrecondition,
+                "granting principal is unavailable"
+            ) | (
+                tonic::Code::Unauthenticated,
+                "management identity is no longer enabled"
+            )
+        ));
+        assert_eq!(
+            security_catalog.list_security_principals().await.unwrap(),
+            vec![survivor]
+        );
+    }
+
+    #[tokio::test]
     async fn principal_deletion_is_revision_checked_idempotent_and_audited() {
         let object_store = Arc::new(InMemory::new());
         let security_catalog = test_security_catalog_with_store(object_store.clone()).await;
