@@ -428,6 +428,25 @@ async fn wait_for_worker_secret_cache_metrics(
     .await
 }
 
+async fn wait_for_worker_registration(audit_path: &Path, worker: &str, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = FileAuditLog::open(audit_path).unwrap().read_all().unwrap();
+        let registrations = events
+            .iter()
+            .filter(|event| event.action == "worker.registered" && event.resource == worker)
+            .count();
+        if registrations >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "release control process did not register {worker}: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn oidc_authentication_error(
     port: u16,
     token: &str,
@@ -3997,6 +4016,7 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         Some(&worker_metrics_addr_arg),
     );
     wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_registration(&storage.join("audit.jsonl"), "worker-1", 1).await;
     wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
         .await
         .unwrap();
@@ -4197,6 +4217,14 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
     let worker_metrics_addr: std::net::SocketAddr =
         format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let worker_metrics_addr_arg = worker_metrics_addr.to_string();
+    let audit_path = storage.join("audit.jsonl");
+    let worker_registrations_before = FileAuditLog::open(&audit_path)
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .iter()
+        .filter(|event| event.action == "worker.registered" && event.resource == "worker-1")
+        .count();
     let mut worker_process = start_worker_shuffle_process(
         &worker_dir,
         &worker_storage,
@@ -4207,6 +4235,7 @@ async fn delegated_worker_secret_rechecks_actor_scope_in_release_control_process
         Some(&worker_metrics_addr_arg),
     );
     wait_for_gateway(&mut worker_process.0, worker_exchange_addr).await;
+    wait_for_worker_registration(&audit_path, "worker-1", worker_registrations_before + 1).await;
     wait_for_worker_secret_cache_metrics(worker_metrics_addr, 0, 0, Duration::from_secs(5))
         .await
         .unwrap();
