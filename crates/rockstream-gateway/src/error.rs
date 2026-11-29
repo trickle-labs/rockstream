@@ -1,6 +1,6 @@
 //! Gateway error types.
 
-use rockstream_types::diagnostic::{record_diagnostic, redact_secrets, DiagnosticOccurrence};
+use rockstream_types::diagnostic::{record_diagnostic, DiagnosticOccurrence};
 use rockstream_types::error_code::{ErrorCode, ErrorDescriptor};
 use uuid::Uuid;
 
@@ -179,11 +179,10 @@ impl std::fmt::Display for GatewayError {
                 "[RS-2060] write.epoch_exhausted: commit epoch reached u64::MAX. next_steps: create a new shard before retrying.",
             );
         }
-        if let Self::QueryTimeExecutionFailed { detail } = self {
-            let detail = redact_secrets(detail);
+        if matches!(self, Self::QueryTimeExecutionFailed { .. }) {
             return write!(
                 f,
-                "[RS-2026] query.query_time_execution_failed: query-time execution failed: {detail}. next_steps: {}",
+                "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: {}",
                 ErrorDescriptor::lookup(ErrorCode::new(2026))
                     .map(|descriptor| descriptor.default_next_steps.as_str())
                     .unwrap_or("Retry after simplifying the query."),
@@ -331,8 +330,10 @@ impl GatewayError {
                 ("row_limit".to_string(), row_limit.to_string()),
                 ("byte_limit".to_string(), byte_limit.to_string()),
             ],
-            Self::QueryTimeExecutionFailed { detail }
-            | Self::ReadOverloaded { reason: detail }
+            Self::QueryTimeExecutionFailed { .. } => {
+                vec![("detail".to_string(), "[REDACTED]".to_string())]
+            }
+            Self::ReadOverloaded { reason: detail }
             | Self::NotSupported(detail)
             | Self::ParseError(detail)
             | Self::PgWire(detail) => vec![("detail".to_string(), detail.clone())],
@@ -453,14 +454,22 @@ mod tests {
     }
 
     #[test]
-    fn query_time_execution_error_redacts_secret_details() {
+    fn query_time_execution_error_hides_unstructured_details() {
         let error = GatewayError::QueryTimeExecutionFailed {
-            detail: "DataFusion failed with token=fixture-token password=fixture-password"
+            detail: "DataFusion rejected SQL literal 'fixture-sql-secret' with token=fixture-token"
                 .to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "[RS-2026] query.query_time_execution_failed: query-time execution failed: DataFusion failed with token=[REDACTED] password=[REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
+        );
+        let occurrence = error.diagnostic_occurrence();
+        let correlation_id = occurrence.correlation_id.to_string();
+        assert_eq!(
+            occurrence
+                .render_json()
+                .replace(&correlation_id, "<correlation_id>"),
+            r#"{"code":"RS-2026","correlation_id":"<correlation_id>","message":"Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED])","context":{"detail":"[REDACTED]"},"retry_after":null}"#
         );
     }
 }
