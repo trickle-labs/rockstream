@@ -13,13 +13,14 @@ use reqwest::{
 };
 use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use super::{AuthError, JwtClaims};
 
 pub const MAX_OIDC_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_JWKS_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_JWKS_KEYS: usize = 100;
+const MAX_JWKS_REFRESH_WAITERS: usize = 64;
 const MAX_JWKS_MODULUS_BYTES: usize = 1024;
 const MAX_RSA_EXPONENT_BYTES: usize = 8;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -104,6 +105,7 @@ pub struct OidcVerifier {
     client: Client,
     cache: RwLock<Option<CachedJwks>>,
     refresh: Mutex<()>,
+    refresh_waiters: Semaphore,
     cache_metric: rockstream_types::metrics::JwksCacheSizeMetric,
 }
 
@@ -119,6 +121,7 @@ impl OidcVerifier {
             client,
             cache: RwLock::new(None),
             refresh: Mutex::new(()),
+            refresh_waiters: Semaphore::new(MAX_JWKS_REFRESH_WAITERS),
             cache_metric: rockstream_types::metrics::JwksCacheSizeMetric::register(),
         };
         let fetched = verifier.fetch_jwks().await?;
@@ -249,9 +252,18 @@ impl OidcVerifier {
             CachedKey::Expired => {}
         }
 
-        // Coalesce cache-expiry races into one issuer request. Recheck after
-        // acquiring the lock so waiters use the refreshed cache entry.
-        let _refresh = self.refresh.lock().await;
+        // Admit only bounded waiters behind the single issuer refresh.
+        let (_waiter, _waiter_metric, _refresh) = match self.refresh.try_lock() {
+            Ok(refresh) => (None, None, refresh),
+            Err(_) => {
+                let waiter = self
+                    .refresh_waiters
+                    .try_acquire()
+                    .map_err(|_| unauthenticated("OIDC JWKS refresh wait capacity is full"))?;
+                let metric = rockstream_types::metrics::JwksRefreshWaiterMetric::register();
+                (Some(waiter), Some(metric), self.refresh.lock().await)
+            }
+        };
         match self.cached_lookup(kid) {
             CachedKey::Fresh(key) => return Ok(key),
             CachedKey::FreshMiss => {
@@ -792,6 +804,101 @@ mod tests {
             assert_eq!(claims.sub, "alice");
             assert_eq!(claims.exp, Some(4_102_444_800));
         }
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_cache_refresh_waiters_are_bounded_and_cancellation_safe() {
+        async fn read_request(stream: &mut tokio::net::TcpStream) {
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+        }
+
+        async fn respond(mut stream: tokio::net::TcpStream) {
+            let body = TEST_JWKS.as_bytes();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+
+        async fn wait_for_permits(verifier: &OidcVerifier, expected: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while verifier.refresh_waiters.available_permits() != expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("JWKS refresh waiter permits did not reach the expected value");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (refresh_started_tx, refresh_started_rx) = tokio::sync::oneshot::channel();
+        let (release_refresh_tx, release_refresh_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut initial, _) = listener.accept().await.unwrap();
+            read_request(&mut initial).await;
+            respond(initial).await;
+
+            let (mut refresh, _) = listener.accept().await.unwrap();
+            read_request(&mut refresh).await;
+            refresh_started_tx.send(()).unwrap();
+            release_refresh_rx.await.unwrap();
+            respond(refresh).await;
+            2
+        });
+
+        let config = OidcConfig::new(
+            "https://issuer.example",
+            "rockstream",
+            format!("http://{address}/jwks"),
+        )
+        .unwrap();
+        let verifier = std::sync::Arc::new(OidcVerifier::new(config).await.unwrap());
+        verifier.cache.write().as_mut().unwrap().expires_at = Instant::now();
+
+        let leader_verifier = std::sync::Arc::clone(&verifier);
+        let leader = tokio::spawn(async move { leader_verifier.verify(VALID_TOKEN).await });
+        tokio::time::timeout(Duration::from_secs(5), refresh_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut waiters = (0..MAX_JWKS_REFRESH_WAITERS)
+            .map(|_| {
+                let verifier = std::sync::Arc::clone(&verifier);
+                tokio::spawn(async move { verifier.verify(VALID_TOKEN).await })
+            })
+            .collect::<Vec<_>>();
+        wait_for_permits(&verifier, 0).await;
+        assert_eq!(
+            verifier.verify(VALID_TOKEN).await.unwrap_err().to_string(),
+            "[RS-2400] auth.unauthenticated: OIDC JWKS refresh wait capacity is full"
+        );
+
+        let cancelled = waiters.remove(0);
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        wait_for_permits(&verifier, 1).await;
+        let replacement_verifier = std::sync::Arc::clone(&verifier);
+        let replacement =
+            tokio::spawn(async move { replacement_verifier.verify(VALID_TOKEN).await });
+        wait_for_permits(&verifier, 0).await;
+
+        release_refresh_tx.send(()).unwrap();
+        for task in std::iter::once(leader).chain(waiters).chain([replacement]) {
+            let claims = task.await.unwrap().unwrap();
+            assert_eq!(claims.issuer.as_deref(), Some("https://issuer.example"));
+            assert_eq!(claims.sub, "alice");
+            assert_eq!(claims.exp, Some(4_102_444_800));
+        }
+        assert_eq!(
+            verifier.refresh_waiters.available_permits(),
+            MAX_JWKS_REFRESH_WAITERS
+        );
         assert_eq!(server.await.unwrap(), 2);
     }
 
