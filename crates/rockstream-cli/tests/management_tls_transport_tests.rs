@@ -597,6 +597,14 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     assert!(node.registered_at_ms > 0);
     assert_eq!(node.source_version, before_workers.source_version);
 
+    catalog.refresh().await.unwrap();
+    let prior_audit_event_ids = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.event_id)
+        .collect::<Vec<_>>();
     assert!(
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -1034,7 +1042,8 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     let mut auth_failures = audit
         .iter()
         .filter(|record| {
-            record.action == SecurityAuditClass::AuthenticationFailure
+            !prior_audit_event_ids.contains(&record.event_id)
+                && record.action == SecurityAuditClass::AuthenticationFailure
                 && record.actor == AuditIdentity::Unknown
         })
         .cloned()
@@ -1061,7 +1070,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     };
     assert_eq!(
         auth_failures,
-        vec![unknown_failure.clone(), unknown_failure]
+        vec![unknown_failure.clone(); 4]
     );
 
     let mut rejected_node_identity = audit
