@@ -2522,7 +2522,7 @@ async fn concurrent_grant_updates_commit_one_revision_and_recover_exact_operatio
             expected_grantor_revision: 1,
             idempotency_key: operation_id.to_owned(),
             preset_grants: vec![SecurityPresetGrant {
-                preset: serde_json::to_value(&grant.preset)
+                preset: serde_json::to_value(grant.preset)
                     .unwrap()
                     .as_str()
                     .unwrap()
@@ -2571,7 +2571,7 @@ async fn concurrent_grant_updates_commit_one_revision_and_recover_exact_operatio
             "principal_id": target.id.0,
             "revision": 2,
             "preset_grants": [{
-                "preset": serde_json::to_value(&winning_grant.preset).unwrap(),
+                "preset": serde_json::to_value(winning_grant.preset).unwrap(),
                 "scope": serde_json::to_value(&winning_grant.scope).unwrap(),
             }],
             "scoped_grants": [],
