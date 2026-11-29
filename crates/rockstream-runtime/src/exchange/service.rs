@@ -1170,7 +1170,7 @@ mod tests {
     use rockstream_storage::shard_db::ShardDb;
     use rockstream_types::config::{ExchangeConfig, WorkerConfig};
     use rockstream_types::exchange::ShuffleCompression;
-    use rockstream_types::ids::WorkerId;
+    use rockstream_types::ids::{LeaseToken, ShardId, WorkerId};
     use rockstream_types::lease::ShardLease;
     use rockstream_types::topology::{
         CapacityHeadroom, NodeRole, WorkerCapabilities, WorkerInfo, WorkerLifecycleState,
@@ -1781,6 +1781,119 @@ mod tests {
         let _ = tx_close.send(());
         server_handle.abort();
         eprintln!("TEST FINISHED");
+    }
+
+    #[tokio::test]
+    async fn worker_shuffle_mtls_reload_preserves_active_stream_work() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let pki = rockstream_test_support::pki::TestPki::generate();
+        let _ = pki.generate_gen2_pki();
+        let server_tls = pki.worker_tls_config(3);
+        let gen2_server_tls = pki.gen2_worker_tls_config(3);
+        let client_tls =
+            pki.worker_tls_config_with_ca(4, gen2_server_tls.ca_cert_path.clone().unwrap());
+        let reloader = Arc::new(
+            rockstream_types::tls::TlsCertificateReloader::new(server_tls.clone()).unwrap(),
+        );
+
+        let (_, target_db) = shard_db("mtls-reload-target").await;
+        let source_shard = ShardId(0);
+        let target_shard = ShardId(1);
+        let source_worker = WorkerId(4);
+        let target_worker = WorkerId(3);
+        let active_shards = Arc::new(RwLock::new(HashMap::from([(
+            target_shard,
+            crate::client::ShardState {
+                lease: ShardLease::new(target_shard, target_worker, LeaseToken(1)),
+                db: Some(target_db),
+            },
+        )])));
+        let topology_workers = Arc::new(RwLock::new(HashMap::from([(
+            source_worker,
+            worker_info(source_worker.0, "peer".to_owned(), "host", "az"),
+        )])));
+        let shard_leases = Arc::new(RwLock::new(HashMap::from([(
+            source_shard,
+            ShardLease::new(source_shard, source_worker, LeaseToken(1)),
+        )])));
+        let registry = ExchangeRegistry::with_worker_state(active_shards, topology_workers)
+            .with_shard_leases(shard_leases);
+        let (inlet_tx, mut inlet_rx) = mpsc::channel(2);
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("a", arrow::datatypes::DataType::Int64, false),
+            arrow::datatypes::Field::new("b", arrow::datatypes::DataType::Int64, false),
+        ]));
+        registry.register(100, target_shard.0 as u32, inlet_tx, schema);
+
+        let service = ExchangeService::new(registry)
+            .with_internal_tls(server_tls)
+            .with_tls_reloader(reloader.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_handle = service.start_listener(listener).await.unwrap();
+        let peers = Arc::new(RwLock::new(HashMap::from([(
+            target_worker,
+            address.to_string(),
+        )])));
+        let pool = ShuffleClientPool::new(peers).with_internal_tls(client_tls);
+        let mut client = pool.get_client(target_worker).await.unwrap();
+        let (frame_tx, frame_rx) = mpsc::channel(2);
+        let stream = futures::stream::unfold(frame_rx, |mut receiver| async move {
+            receiver.recv().await.map(|frame| (frame, receiver))
+        });
+        let mut request = tonic::Request::new(stream);
+        request.metadata_mut().insert(
+            "protocol_version",
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        let mut response = client.shuffle_stream(request).await.unwrap().into_inner();
+
+        for (seq, row) in [(1, (10, 100)), (2, (20, 200))] {
+            if seq == 2 {
+                reloader.reload(gen2_server_tls.clone()).unwrap();
+            }
+            let expected_rows = vec![row];
+            let zset = ArrowZSet::from_ab_rows(&expected_rows, 1);
+            frame_tx
+                .send(ShuffleFrame {
+                    exchange_id: 100,
+                    src_shard: source_shard.0 as u32,
+                    target_shard: target_shard.0 as u32,
+                    epoch: 1,
+                    seq,
+                    payload: serialize_zset(&zset).unwrap().into(),
+                    row_count: zset.num_rows() as u32,
+                })
+                .await
+                .unwrap();
+            let ack = tokio::time::timeout(Duration::from_secs(5), response.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ack,
+                ShuffleAck {
+                    exchange_id: 100,
+                    src_shard: source_shard.0 as u32,
+                    target_shard: target_shard.0 as u32,
+                    epoch: 1,
+                    seq,
+                    credit_grant: 1,
+                    owned_result: Default::default(),
+                }
+            );
+            let received = tokio::time::timeout(Duration::from_secs(5), inlet_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.positive_ab_rows(), expected_rows);
+        }
+
+        drop(frame_tx);
+        assert!(response.next().await.is_none());
+        service.shutdown().await;
+        server_handle.await.unwrap();
     }
 
     #[tokio::test]
