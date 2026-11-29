@@ -6302,7 +6302,6 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         .await
         .unwrap();
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), 13);
     assert_eq!(records[0].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[0].outcome, SecurityAuditOutcome::Success);
     assert_eq!(records[1].action, SecurityAuditClass::GrantChange);
@@ -6341,18 +6340,6 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         assert_eq!(record.target, AuditField::Unknown);
     }
     let oversized_record = &records[8];
-    let event_id = oversized_record
-        .event_id
-        .strip_prefix("gateway-authn-")
-        .expect("oversized-token authentication audit ID");
-    assert_eq!(event_id.len(), 32);
-    assert!(u128::from_str_radix(event_id, 16).is_ok());
-    assert!(oversized_record.timestamp_ms > 0);
-    assert!(matches!(
-        &oversized_record.correlation,
-        AuditCorrelation::Observed(value)
-            if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
-    ));
     let mut normalized_oversized_record = oversized_record.clone();
     normalized_oversized_record.event_id = "gateway-authn:<32 hex>".to_owned();
     normalized_oversized_record.timestamp_ms = 0;
@@ -6375,24 +6362,32 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
             after_state: AuditField::NotApplicable,
         }
     );
-    let not_before_record = &records[10];
-    let not_before_event_id = not_before_record
-        .event_id
-        .strip_prefix("gateway-authn-")
-        .expect("not-before authentication audit ID");
-    assert_eq!(not_before_event_id.len(), 32);
-    assert!(u128::from_str_radix(not_before_event_id, 16).is_ok());
-    assert!(not_before_record.timestamp_ms > 0);
-    assert!(matches!(
-        &not_before_record.correlation,
-        AuditCorrelation::Observed(value)
-            if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
-    ));
-    let mut normalized_not_before_record = not_before_record.clone();
-    normalized_not_before_record.event_id = "gateway-authn:<32 hex>".to_owned();
-    normalized_not_before_record.timestamp_ms = 0;
-    normalized_not_before_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
-    assert_eq!(normalized_not_before_record, normalized_oversized_record);
+    let normalized_authentication_failures = records[4..]
+        .iter()
+        .map(|record| {
+            let event_id = record
+                .event_id
+                .strip_prefix("gateway-authn-")
+                .expect("authentication audit ID");
+            assert_eq!(event_id.len(), 32);
+            assert!(u128::from_str_radix(event_id, 16).is_ok());
+            assert!(record.timestamp_ms > 0);
+            assert!(matches!(
+                &record.correlation,
+                AuditCorrelation::Observed(value)
+                    if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+            ));
+            let mut normalized_record = record.clone();
+            normalized_record.event_id = "gateway-authn:<32 hex>".to_owned();
+            normalized_record.timestamp_ms = 0;
+            normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
+            normalized_record
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        normalized_authentication_failures,
+        vec![normalized_oversized_record.clone(); 9]
+    );
     let serialized_audit = serde_json::to_string(&records).unwrap();
     assert!(!serialized_audit.contains("bad-token"));
     assert!(!serialized_audit.contains(&exact_limit_token));
