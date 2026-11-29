@@ -100,6 +100,20 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: needs.ci-policy.outputs.scope == 'full'
+      - name: Record advisory Cargo impact (shadow only)
+        if: github.event_name == 'pull_request' && needs.ci-policy.outputs.scope == 'full'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python3 -B scripts/ci-impact-shadow.py
+      - name: Upload advisory CI impact
+        if: github.event_name == 'pull_request' && needs.ci-policy.outputs.scope == 'full'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-impact-shadow
+          path: target/ci-impact-shadow.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Free runner disk space
         if: needs.ci-policy.outputs.scope == 'full'
         run: |
@@ -174,6 +188,8 @@ jobs:
         run: python3 -B scripts/ci-preflight.test.py
       - name: CI timing-report self-tests
         run: python3 -B scripts/ci-run-metrics.test.py
+      - name: CI shadow impact self-tests
+        run: python3 -B scripts/ci-impact-shadow.test.py
       - name: CI prose-only scope and required-check self-tests
         run: python3 -B scripts/ci-scope.test.py
       - name: Validate Cargo test target assignment

@@ -177,3 +177,69 @@ or the frozen release-process qualification required for #132.
 ## Boundaries
 
 The libtest accounting report proves that tests were selected and reported results, **not** that a test's assertions faithfully exercise production behavior (see [test-suite audit](test-suite-audit-2026-09-21.md)). Benchmarks, doctests, cargo-fuzz engine execution, FizzBee, Verus, and long-lived soak reports are tracked by their separate existing tools; they cannot be inferred from this test-case manifest. A test that silently early-returns without printing a skip cannot be proven to execute its claimed scenario by libtest alone: such tests need explicit scenario assertions and fail-closed prerequisites. CI sets `ROCKSTREAM_REQUIRE_DOCKER=1` on Docker-owned test suites and preflights the daemon.
+
+## Advisory impact analysis (#458)
+
+Full-scope PR CI now records a `ci-impact-shadow` artifact from the existing
+quality job. This is **shadow-only**: no workflow or required check reads this
+report to decide whether to run, pass, or merge. Existing full/prose selection,
+test ownership, feature and service requirements, formal proofs, clean
+cross-platform qualification, benchmarks, Docker, HA and release requirements
+remain unchanged. Independent workflows are outside this model and unchanged.
+
+The classifier (`scripts/ci-impact-shadow.py`) checks the exact candidate
+checkout and base ancestry, obtains a NUL-delimited complete Git diff without
+rename inference, and reads live workspace Cargo metadata without resolving or
+downloading dependencies. The model includes all declared local dependency
+edges, including optional, target-specific, build, development and renamed
+dependencies. Reverse transitive closure includes cycles. The existing
+inventory's actual target assignment and job selection determine impacted
+accounted PR jobs, including explicit target owners and supplemental selections.
+If any target's package is affected, the entire owner job is selected.
+
+The initial model accepts only added or modified regular Rust files beneath
+`src/`, `tests/` or `benches/` in known product crates. A deletion (including
+the old side of a rename), manifest, lockfile, build script, fixture, contract,
+proof outside those crate paths, vendored code, ordinary documentation,
+workflow or unknown input yields full fallback. A dirty or mismatched
+checkout, incomplete diff, unsupported metadata, unresolved local dependency,
+invalid inventory or timeout also produces no omission proposal.
+
+Interpret the revision-bound JSON report as follows:
+
+- `all_accounted_pr_jobs`: the existing accounting job universe; all actual
+  admission conditions remain unchanged.
+- `graph_selected_pr_jobs`: jobs with at least one target in the changed
+  package or its reverse dependency closure.
+- `graph_unaffected_pr_jobs`: jobs not reached by the declared Cargo graph,
+  **not** proof of independence.
+- `review_candidate_pr_jobs` and `review_candidate_target_ids`: the smaller
+  investigation-only set drawn from workspace, crates, ops and storage/SQL
+  shards. Gateway, PostgreSQL differential, simulation, HA, oracle and
+  non-accounting qualification remain held regardless of the graph.
+- `hypothetical_retained_pr_jobs`: the accounting jobs remaining after this
+  hypothetical selection, not the jobs actually executed.
+- `full_fallback` (or no report): no proposed omission. The report has no
+  authority to approve a candidate.
+
+Reproduce on a clean checkout of the exact candidate, with its actual base
+as an ancestor (do not substitute an unrelated branch tip):
+
+```sh
+python3 -B scripts/ci-impact-shadow.py --base "$BASE_SHA" --revision "$CANDIDATE_SHA"
+python3 -B scripts/ci-impact-shadow.test.py
+```
+
+Before proposing any narrower admission policy, gather shadow artifacts from
+representative ready code PRs that still execute the existing full CI. Join
+reports to the same candidate revision's accounting artifacts and complete job
+outcomes/timing report. Compare the exact candidate target identities and actual
+test execution evidence, and count failures in would-be deferred jobs as
+counterexamples to the proposal. Missing, cancelled, incomplete, or
+revision-mismatched artifacts are inconclusive. A green sample is not proof
+that the dependency model is complete; cross-crate includes, spawned binaries,
+generated inputs, feature interaction and non-Cargo safety/contract edges need
+separate analysis and negative controls before any omission is enabled.
+Measure candidate job execution minutes separately from workflow wall time;
+shadow reports alone do not establish latency savings. Review any future policy
+change with the maintainers and keep the existing fail-closed gate until then.
