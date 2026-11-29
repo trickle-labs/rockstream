@@ -1,7 +1,6 @@
 //! Bounded runtime diagnostics shared by every public renderer.
 
 use crate::error_code::{ErrorCode, ErrorDescriptor};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -374,22 +373,31 @@ fn redact_secrets_text(input: &str) -> String {
 }
 
 fn contains_encoded_private_key(input: &str) -> bool {
-    if input.len() < 40 {
-        return false;
-    }
+    input
+        .split(|character: char| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '+' | '/')
+        })
+        .any(|candidate| {
+            if candidate.len() < 40 {
+                return false;
+            }
 
-    let mut decoded = [0; 64];
-    let mut reader = base64::read::DecoderReader::new(input.as_bytes(), &BASE64_STANDARD);
-    let Ok(len) = std::io::Read::read(&mut reader, &mut decoded) else {
-        return false;
-    };
-    let decoded = &decoded[..len];
-    decoded
-        .windows(b"-----BEGIN ".len())
-        .any(|window| window == b"-----BEGIN ")
-        && decoded
-            .windows(b"PRIVATE KEY-----".len())
-            .any(|window| window == b"PRIVATE KEY-----")
+            let mut decoded = [0; 64];
+            let mut reader = base64::read::DecoderReader::new(
+                candidate.as_bytes(),
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+            );
+            let Ok(len) = std::io::Read::read(&mut reader, &mut decoded) else {
+                return false;
+            };
+            let decoded = &decoded[..len];
+            decoded
+                .windows(b"-----BEGIN ".len())
+                .any(|window| window == b"-----BEGIN ")
+                && decoded
+                    .windows(b"PRIVATE KEY-----".len())
+                    .any(|window| window == b"PRIVATE KEY-----")
+        })
 }
 
 fn count_redaction_markers(input: &str, redacted: &str) -> usize {
@@ -639,6 +647,8 @@ mod duration_millis {
 mod tests {
     use super::*;
     use crate::error_code::{RS_2004, RS_2018};
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
 
     fn correlation_id() -> Uuid {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
@@ -706,6 +716,12 @@ mod tests {
             ),
             "[REDACTED_PRIVATE_KEY_MATERIAL]"
         );
+        let encoded_private_key = BASE64_STANDARD
+            .encode("-----BEGIN PRIVATE KEY-----\nfixture key material\n-----END PRIVATE KEY-----");
+        assert_eq!(
+            redact_secrets(&format!("upstream diagnostic: {encoded_private_key}")),
+            "[REDACTED_PRIVATE_KEY_MATERIAL]"
+        );
         assert_eq!(
             redact_secrets_with_count(
                 r#"{"token":"fixture-token","password": "fixture password"}"#
@@ -764,18 +780,30 @@ mod tests {
 
     #[test]
     fn occurrence_redaction_counts_secret_values_in_context() {
-        let mut occurrence =
-            DiagnosticOccurrence::new(RS_2018, correlation_id(), [], None, None).unwrap();
+        let mut occurrence = DiagnosticOccurrence::new(
+            RS_2018,
+            correlation_id(),
+            [],
+            Some(Duration::from_millis(1500)),
+            None,
+        )
+        .unwrap();
+        let encoded_private_key = BASE64_STANDARD
+            .encode("-----BEGIN PRIVATE KEY-----\nfixture key material\n-----END PRIVATE KEY-----");
         occurrence.context.insert(
             "detail".to_string(),
-            "password=fixture-password".to_string(),
+            format!("upstream diagnostic: {encoded_private_key}"),
         );
 
         let (redacted, count) = occurrence.redacted_with_count();
         assert_eq!(count, 1);
         assert_eq!(
             redacted.context.get("detail").map(String::as_str),
-            Some("password=[REDACTED]")
+            Some("[REDACTED_PRIVATE_KEY_MATERIAL]")
+        );
+        assert_eq!(
+            occurrence.render_json(),
+            r#"{"code":"RS-2018","correlation_id":"11111111-1111-4111-8111-111111111111","message":"Published frontier exceeded the session max_staleness bound; query proceeded (detail=[REDACTED_PRIVATE_KEY_MATERIAL])","context":{"detail":"[REDACTED_PRIVATE_KEY_MATERIAL]"},"retry_after":1500}"#
         );
     }
 }
