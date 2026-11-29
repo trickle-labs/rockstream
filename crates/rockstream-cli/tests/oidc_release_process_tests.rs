@@ -5573,6 +5573,117 @@ async fn service_principal_deletion_survives_release_process_restart() {
 }
 
 #[tokio::test]
+async fn concurrent_release_process_admin_deletions_preserve_one_durable_administrator() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("control-storage");
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let first_admin = mtls_principal_with_fingerprint(certificate_sha256(&pki.cli_cert_path));
+    let mut second_admin =
+        mtls_operator_with_fingerprint(certificate_sha256(&pki.secondary_cli_cert_path));
+    second_admin.display_name = "mTLS secondary administrator".to_owned();
+    second_admin.preset_grants = [PermissionPreset::Administrator, PermissionPreset::Operator]
+        .into_iter()
+        .map(|preset| ScopedPresetGrant {
+            preset,
+            scope: PolicyScope::Cluster,
+        })
+        .collect();
+    let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_control_process_with_operator(
+        temp.path(),
+        &storage,
+        address,
+        management_address,
+        &pki,
+        None,
+        false,
+        Some(second_admin.clone()),
+        true,
+        false,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, address).await;
+    let mut first_management = wait_for_release_management_client(management_address, &pki).await;
+    let second_tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(
+            std::fs::read(&pki.ca_cert_path).unwrap(),
+        ))
+        .identity(Identity::from_pem(
+            std::fs::read(&pki.secondary_cli_cert_path).unwrap(),
+            std::fs::read(&pki.secondary_cli_key_path).unwrap(),
+        ));
+    let second_channel = Endpoint::from_shared(format!("https://{management_address}"))
+        .unwrap()
+        .tls_config(second_tls)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut second_management = ManagementServiceClient::new(second_channel);
+    let (first, second) = tokio::join!(
+        first_management.delete_security_principal(DeleteSecurityPrincipalRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: second_admin.id.0,
+            expected_revision: second_admin.revision,
+            expected_grantor_revision: first_admin.revision,
+            idempotency_key: "55e1cead-3131-41d0-aeed-e2333f1a7761".to_owned(),
+        }),
+        second_management.delete_security_principal(DeleteSecurityPrincipalRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: first_admin.id.0,
+            expected_revision: first_admin.revision,
+            expected_grantor_revision: second_admin.revision,
+            idempotency_key: "4d10ff90-2dbd-438b-8ee2-febc06532f82".to_owned(),
+        }),
+    );
+
+    let (deleted, rejected, survivor, expected_deleted_id) = match (first, second) {
+        (Ok(deleted), Err(rejected)) => (deleted.into_inner(), rejected, first_admin, 2),
+        (Err(rejected), Ok(deleted)) => (deleted.into_inner(), rejected, second_admin, 1),
+        _ => panic!("exactly one concurrent administrator deletion must succeed"),
+    };
+    assert_eq!(
+        deleted.protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    assert_eq!(deleted.deleted_revision, 2);
+    assert_eq!(deleted.principal_id, expected_deleted_id);
+    assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
+    assert!(matches!(
+        (rejected.code(), rejected.message()),
+        (
+            tonic::Code::FailedPrecondition,
+            "granting principal is unavailable"
+        ) | (
+            tonic::Code::Unauthenticated,
+            "management identity is no longer enabled"
+        )
+    ));
+    assert!(process.0.try_wait().unwrap().is_none());
+    drop(first_management);
+    drop(second_management);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    drop(process);
+
+    let store = rockstream_storage::build_runtime_object_store(
+        &storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let catalog = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.list_security_principals().await.unwrap(),
+        vec![survivor]
+    );
+}
+
+#[tokio::test]
 async fn last_management_administrator_grant_removal_is_rejected_across_release_restart() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
