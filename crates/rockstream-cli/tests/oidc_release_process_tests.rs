@@ -2101,11 +2101,23 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         "RS-2401: asserted user actor is no longer authorized for this operation and scope; Request elevated RBAC role from an admin or contact the namespace owner"
     );
     let identity_denial = client
-        .deploy_delegated(request, &wrong_deployment)
+        .deploy_delegated(request.clone(), &wrong_deployment)
         .await
         .unwrap_err();
     assert_eq!(
         identity_denial.to_string(),
+        "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+    let (signed_data, signature) = assertion.rsplit_once('.').unwrap();
+    let mut signature = signature.as_bytes().to_vec();
+    signature[0] = if signature[0] == b'A' { b'B' } else { b'A' };
+    let forged_assertion = format!("{signed_data}.{}", String::from_utf8(signature).unwrap());
+    let forged_denial = client
+        .deploy_delegated(request, &forged_assertion)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        forged_denial.to_string(),
         "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
     );
 
@@ -2123,7 +2135,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_before);
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), audit_before.len() + 2);
+    assert_eq!(records.len(), audit_before.len() + 3);
     assert_eq!(&records[..audit_before.len()], audit_before.as_slice());
     let denial = &records[audit_before.len()];
     assert!(denial.event_id.starts_with("gateway-delegation:"));
@@ -2146,33 +2158,37 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
             after_state: AuditField::NotApplicable,
         }
     );
-    let rejected_identity = &records[audit_before.len() + 1];
-    assert!(rejected_identity
-        .event_id
-        .starts_with("gateway-delegation:"));
-    assert!(rejected_identity.timestamp_ms > 0);
-    assert!(matches!(
-        rejected_identity.actor,
-        AuditIdentity::Unverified(_)
-    ));
-    assert_eq!(
-        rejected_identity,
-        &SecurityAuditRecord {
-            format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
-            event_id: rejected_identity.event_id.clone(),
-            timestamp_ms: rejected_identity.timestamp_ms,
-            actor: rejected_identity.actor.clone(),
-            target: AuditField::Known("gateway_data_plane".to_owned()),
-            scope: AuditField::Unknown,
-            action: SecurityAuditClass::AuthenticationFailure,
-            outcome: SecurityAuditOutcome::Denied,
-            correlation: AuditCorrelation::Unknown,
-            operation_id: AuditField::NotApplicable,
-            policy_revision: AuditField::NotApplicable,
-            before_state: AuditField::NotApplicable,
-            after_state: AuditField::NotApplicable,
-        }
-    );
+    for rejected_identity in [
+        &records[audit_before.len() + 1],
+        &records[audit_before.len() + 2],
+    ] {
+        assert!(rejected_identity
+            .event_id
+            .starts_with("gateway-delegation:"));
+        assert!(rejected_identity.timestamp_ms > 0);
+        assert!(matches!(
+            rejected_identity.actor,
+            AuditIdentity::Unverified(_)
+        ));
+        assert_eq!(
+            rejected_identity,
+            &SecurityAuditRecord {
+                format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: rejected_identity.event_id.clone(),
+                timestamp_ms: rejected_identity.timestamp_ms,
+                actor: rejected_identity.actor.clone(),
+                target: AuditField::Known("gateway_data_plane".to_owned()),
+                scope: AuditField::Unknown,
+                action: SecurityAuditClass::AuthenticationFailure,
+                outcome: SecurityAuditOutcome::Denied,
+                correlation: AuditCorrelation::Unknown,
+                operation_id: AuditField::NotApplicable,
+                policy_revision: AuditField::NotApplicable,
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            }
+        );
+    }
 }
 
 #[tokio::test]
