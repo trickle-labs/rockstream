@@ -59,6 +59,10 @@ def check_results(needs: dict, *, group: str | None = None) -> str:
             or expected_expensive is None
             or outputs.get("expensive") != expected_expensive):
         raise ValueError("CI classification did not succeed with a valid scope")
+    if outputs.get("deferred") == "true":
+        raise ValueError("Draft PR: qualification deferred; mark ready for review to run required checks")
+    if outputs.get("deferred") != "false":
+        raise ValueError("CI classification did not report a valid admission state")
     matrix_job = {"benchmarks": "benchmark-suites", "verus": "verus-qualify"}.get(group)
     expected = ({"ci-policy", matrix_job} if matrix_job else
                 {"ci-policy", "check-quality", "verus-verify",

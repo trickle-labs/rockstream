@@ -25,7 +25,8 @@ EVENT = {"pull_request": {"base": {"sha": BASE}, "head": {"sha": HEAD}}}
 def needs_for(lane):
     return {
         "ci-policy": {"result": "success", "outputs": {
-            "scope": lane, "expensive": "false" if lane == "prose" else "true"}},
+            "scope": lane, "expensive": "false" if lane == "prose" else "true",
+            "deferred": "false"}},
         "check-quality": {"result": "success"},
         "verus-verify": {"result": "success"},
         "nexmark-regression-gate": {"result": "success"},
@@ -172,6 +173,27 @@ class ScopeTests(unittest.TestCase):
             (plans / "line\nbreak.md").write_text("plan\n")
             newline = commit("prose filename with newline")
             self.assertEqual(classify(many, newline), (0, "scope=prose\n", "CI scope: prose\n"))
+
+    def test_draft_or_unknown_admission_never_passes(self):
+        for lane in ("full", "prose"):
+            for command, matrix in (("check", None), ("check-benchmarks", "benchmark-suites"),
+                                    ("check-verus", "verus-qualify")):
+                for deferred in ("true", "", None, "unknown"):
+                    needs = needs_for(lane)
+                    outputs = needs["ci-policy"]["outputs"]
+                    if deferred is None:
+                        del outputs["deferred"]
+                    else:
+                        outputs["deferred"] = deferred
+                    if matrix:
+                        needs = {"ci-policy": needs["ci-policy"], matrix: {
+                            "result": "skipped" if lane == "prose" else "success"}}
+                    message = ("Draft PR: qualification deferred; mark ready for review to run required checks"
+                               if deferred == "true" else
+                               "CI classification did not report a valid admission state")
+                    with self.subTest(lane=lane, command=command, deferred=deferred):
+                        self.assertEqual(self.run_main(command, {"CI_NEEDS": json.dumps(needs)}),
+                                         (1, "", f"::error::{message}\n"))
 
     def test_gate_success_outputs(self):
         for lane in ("full", "prose"):
