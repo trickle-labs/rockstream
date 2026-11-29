@@ -8467,14 +8467,19 @@ impl GatewayHandler {
                 frontend
                     .explain_incremental_estimate_capacity_text(&normalized_sql, &context)
                     .await
-                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                    .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                        detail: String::new(),
+                    })?
             } else {
                 let analyzed_view = if level == ExplainLevel::Analyze {
                     if let Some(view) = requested_view.as_ref() {
-                        let plan = frontend
-                            .sql_to_plan_node(&normalized_sql)
-                            .await
-                            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+                        let plan =
+                            frontend
+                                .sql_to_plan_node(&normalized_sql)
+                                .await
+                                .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                                    detail: String::new(),
+                                })?;
                         let sink_plan = rockstream_plan::PlanNode::ViewSink {
                             view_name: view.name.clone(),
                             pk: full_row_pk(view.columns.len()),
@@ -8609,7 +8614,9 @@ impl GatewayHandler {
                     frontend
                         .explain_incremental_for_sql(&normalized_sql, level, &[])
                         .await
-                        .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                        .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                            detail: String::new(),
+                        })?
                 }
             };
 
@@ -10808,13 +10815,13 @@ impl GatewayHandler {
                     };
                     let staging_compiled = match compile_result {
                         Ok(compiled) => Arc::new(compiled),
-                        Err(e) => {
+                        Err(_) => {
                             return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
                                 "ERROR".to_owned(),
                                 "42601".to_owned(),
                                 format!(
                                     "[RS-1019] view.compile_failed: {tag} '{view_name}' could not be \
-                                     compiled into an executable operator pipeline: {e}. Next steps: \
+                                     compiled into an executable operator pipeline. Next steps: \
                                      simplify the query to a supported shape (see \
                                      docs/language-features.md), or reference only base tables."
                                 ),
@@ -10991,12 +10998,11 @@ impl GatewayHandler {
                 let plan = rockstream_plan::PlanNode::ViewSink {
                     view_name: view_name.clone(),
                     pk: full_row_pk(initial_columns.len()),
-                    child: Box::new(
-                        frontend
-                            .sql_to_plan_node(&inlined_sql)
-                            .await
-                            .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
-                    ),
+                    child: Box::new(frontend.sql_to_plan_node(&inlined_sql).await.map_err(
+                        |_| GatewayError::QueryTimeExecutionFailed {
+                            detail: String::new(),
+                        },
+                    )?),
                 };
                 let Some((routing_columns, merge_key_columns)) = deployment_routing(&plan) else {
                     return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
@@ -11154,13 +11160,13 @@ impl GatewayHandler {
                         }
                         Some(op_id)
                     }
-                    Err(e) => {
+                    Err(_) => {
                         return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
                             "ERROR".to_owned(),
                             "42601".to_owned(),
                             format!(
                                 "[RS-1019] view.compile_failed: {tag} '{view_name}' could not be \
-                                 compiled into an executable operator pipeline: {e}. Next steps: \
+                                 compiled into an executable operator pipeline. Next steps: \
                                  simplify the query to a supported shape (see \
                                  docs/language-features.md), or reference only base tables."
                             ),
