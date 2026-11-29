@@ -178,7 +178,8 @@ OIDC accepts RS256 tokens up to 16 KiB. The JWKS response is limited to 1 MiB
 and 100 keys; cache entries expire within 60 seconds and honor a shorter issuer
 cache lifetime. Fetches time out after 5 seconds and make at most one retry
 after 250 milliseconds for transient transport, 429, or server errors. An
-expired key is never used after a failed refresh.
+expired key is never used after a failed refresh. At most 64 requests per issuer
+may wait for a refresh; further requests fail closed.
 
 Service-only principals (`LoginMethod::Service`) do not log in interactively.
 They may retain a consumer-scoped `SecretUse` grant for a background connector;

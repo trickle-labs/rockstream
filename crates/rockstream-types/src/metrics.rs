@@ -488,6 +488,7 @@ struct MetricRegistry {
     webhook_pending_size: AtomicU64,
     mtls_cn_cache_size: AtomicU64,
     jwks_cache_sizes: HashMap<u64, (u64, Instant)>,
+    jwks_refresh_waiters: HashMap<u64, ()>,
 
     // Stage lag & Barrier flight metrics
     view_stage_lags: HashMap<String, StageLagBreakdown>,
@@ -652,6 +653,7 @@ impl MetricRegistry {
             webhook_pending_size: AtomicU64::new(0),
             mtls_cn_cache_size: AtomicU64::new(0),
             jwks_cache_sizes: HashMap::new(),
+            jwks_refresh_waiters: HashMap::new(),
             view_stage_lags: HashMap::new(),
             stage_timestamps: HashMap::new(),
             barrier_flight_samples: Vec::new(),
@@ -1410,6 +1412,7 @@ pub fn reset_all() {
         reg.webhook_pending_size.store(0, Ordering::Relaxed);
         reg.mtls_cn_cache_size.store(0, Ordering::Relaxed);
         reg.jwks_cache_sizes.clear();
+        reg.jwks_refresh_waiters.clear();
         reg.view_stage_lags.clear();
         reg.stage_timestamps.clear();
         reg.barrier_flight_samples.clear();
@@ -2444,6 +2447,35 @@ pub fn read_jwks_cache_size() -> u64 {
     with_registry(|reg| current_jwks_cache_size(reg))
 }
 
+static NEXT_JWKS_REFRESH_WAITER_METRIC_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Tracks one request waiting for its issuer's in-flight JWKS refresh.
+pub struct JwksRefreshWaiterMetric {
+    id: u64,
+}
+
+impl JwksRefreshWaiterMetric {
+    pub fn register() -> Self {
+        let id = NEXT_JWKS_REFRESH_WAITER_METRIC_ID.fetch_add(1, Ordering::Relaxed);
+        with_registry(|reg| {
+            reg.jwks_refresh_waiters.insert(id, ());
+        });
+        Self { id }
+    }
+}
+
+impl Drop for JwksRefreshWaiterMetric {
+    fn drop(&mut self) {
+        with_registry(|reg| {
+            reg.jwks_refresh_waiters.remove(&self.id);
+        });
+    }
+}
+
+pub fn read_jwks_refresh_waiters() -> u64 {
+    with_registry(|reg| reg.jwks_refresh_waiters.len() as u64)
+}
+
 pub fn inc_shuffle_compression_disabled_total() {
     with_registry(|reg| {
         reg.shuffle_compression_disabled_total
@@ -3239,6 +3271,13 @@ pub fn generate_prometheus_metrics() -> String {
             current_jwks_cache_size(reg)
         ));
 
+        out.push_str("# HELP jwks_refresh_waiters Gauge showing requests waiting for an OIDC JWKS refresh.\n");
+        out.push_str("# TYPE jwks_refresh_waiters gauge\n");
+        out.push_str(&format!(
+            "jwks_refresh_waiters {}\n\n",
+            reg.jwks_refresh_waiters.len()
+        ));
+
         out.push_str("# HELP checkpoint_export_objects_in_flight Gauge showing checkpoint export copies in flight.\n");
         out.push_str("# TYPE checkpoint_export_objects_in_flight gauge\n");
         out.push_str(&format!(
@@ -3998,6 +4037,46 @@ mod tests {
                 "# HELP jwks_cache_size Gauge showing usable cached OIDC signing keys.",
                 "# TYPE jwks_cache_size gauge",
                 "jwks_cache_size 0",
+            ]
+        );
+        reset_all();
+    }
+
+    #[test]
+    fn jwks_refresh_waiters_metric_tracks_live_waiters_exactly() {
+        let _g = TEST_LOCK.lock().unwrap();
+        reset_all();
+        let metric_lines = || {
+            generate_prometheus_metrics()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("# HELP jwks_refresh_waiters")
+                        || line.starts_with("# TYPE jwks_refresh_waiters")
+                        || line.starts_with("jwks_refresh_waiters ")
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let first = JwksRefreshWaiterMetric::register();
+        let second = JwksRefreshWaiterMetric::register();
+        assert_eq!(
+            metric_lines(),
+            [
+                "# HELP jwks_refresh_waiters Gauge showing requests waiting for an OIDC JWKS refresh.",
+                "# TYPE jwks_refresh_waiters gauge",
+                "jwks_refresh_waiters 2",
+            ]
+        );
+
+        drop(first);
+        assert_eq!(read_jwks_refresh_waiters(), 1);
+        drop(second);
+        assert_eq!(
+            metric_lines(),
+            [
+                "# HELP jwks_refresh_waiters Gauge showing requests waiting for an OIDC JWKS refresh.",
+                "# TYPE jwks_refresh_waiters gauge",
+                "jwks_refresh_waiters 0",
             ]
         );
         reset_all();
