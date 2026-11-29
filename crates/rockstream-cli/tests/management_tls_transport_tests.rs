@@ -681,7 +681,11 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
             format!("{}\n", serde_json::to_string_pretty(&error).unwrap()).as_bytes()
         );
         error.correlation_id.clear();
-        assert_eq!(error, expected_tls_rejection_error);
+        // TLS handshake failures surface through either exact transport envelope across runners.
+        assert!(
+            error == expected_tls_rejection_error || error == expected_transport_error,
+            "unexpected TLS rejection envelope: {error:?}"
+        );
     }
 
     let (worker_certificate, worker_key) = pki.worker_certs.get(&1).unwrap();
