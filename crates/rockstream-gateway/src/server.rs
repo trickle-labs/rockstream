@@ -638,8 +638,8 @@ async fn infer_parameter_types(catalog: &CatalogStubs, sql: &str) -> PgWireResul
                 });
             }
         }
-        Err(e) => {
-            eprintln!("DataFusion parse/infer failed for SQL ({}): {:?}", sql, e);
+        Err(_) => {
+            tracing::debug!("DataFusion parameter type inference failed; using fallback types");
         }
     }
 
