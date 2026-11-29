@@ -1,6 +1,6 @@
 //! Gateway error types.
 
-use rockstream_types::diagnostic::{record_diagnostic, DiagnosticOccurrence};
+use rockstream_types::diagnostic::{record_diagnostic, redact_secrets, DiagnosticOccurrence};
 use rockstream_types::error_code::{ErrorCode, ErrorDescriptor};
 use uuid::Uuid;
 
@@ -180,6 +180,7 @@ impl std::fmt::Display for GatewayError {
             );
         }
         if let Self::QueryTimeExecutionFailed { detail } = self {
+            let detail = redact_secrets(detail);
             return write!(
                 f,
                 "[RS-2026] query.query_time_execution_failed: query-time execution failed: {detail}. next_steps: {}",
@@ -448,6 +449,18 @@ mod tests {
             e.to_string().contains('3') && e.to_string().contains('2'),
             "expected counts in: {}",
             e
+        );
+    }
+
+    #[test]
+    fn query_time_execution_error_redacts_secret_details() {
+        let error = GatewayError::QueryTimeExecutionFailed {
+            detail: "DataFusion failed with token=fixture-token password=fixture-password"
+                .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: DataFusion failed with token=[REDACTED] password=[REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
         );
     }
 }
