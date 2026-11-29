@@ -1,7 +1,6 @@
 //! Bounded runtime diagnostics shared by every public renderer.
 
 use crate::error_code::{ErrorCode, ErrorDescriptor};
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -648,6 +647,7 @@ mod duration_millis {
 mod tests {
     use super::*;
     use crate::error_code::{RS_2004, RS_2018};
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine as _;
 
     fn correlation_id() -> Uuid {
