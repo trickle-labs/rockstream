@@ -780,18 +780,30 @@ mod tests {
 
     #[test]
     fn occurrence_redaction_counts_secret_values_in_context() {
-        let mut occurrence =
-            DiagnosticOccurrence::new(RS_2018, correlation_id(), [], None, None).unwrap();
+        let mut occurrence = DiagnosticOccurrence::new(
+            RS_2018,
+            correlation_id(),
+            [],
+            Some(Duration::from_millis(1500)),
+            None,
+        )
+        .unwrap();
+        let encoded_private_key = BASE64_STANDARD
+            .encode("-----BEGIN PRIVATE KEY-----\nfixture key material\n-----END PRIVATE KEY-----");
         occurrence.context.insert(
             "detail".to_string(),
-            "password=fixture-password".to_string(),
+            format!("upstream diagnostic: {encoded_private_key}"),
         );
 
         let (redacted, count) = occurrence.redacted_with_count();
         assert_eq!(count, 1);
         assert_eq!(
             redacted.context.get("detail").map(String::as_str),
-            Some("password=[REDACTED]")
+            Some("[REDACTED_PRIVATE_KEY_MATERIAL]")
+        );
+        assert_eq!(
+            occurrence.render_json(),
+            r#"{"code":"RS-2018","correlation_id":"11111111-1111-4111-8111-111111111111","message":"Published frontier exceeded the session max_staleness bound; query proceeded (detail=[REDACTED_PRIVATE_KEY_MATERIAL])","context":{"detail":"[REDACTED_PRIVATE_KEY_MATERIAL]"},"retry_after":1500}"#
         );
     }
 }
