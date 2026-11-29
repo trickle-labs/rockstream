@@ -6494,6 +6494,93 @@ async fn oidc_startup_rejects_unavailable_jwks_before_listening() {
 }
 
 #[tokio::test]
+async fn oidc_startup_rejects_each_missing_required_setting_before_listening() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    for (missing, issuer, audience, jwks_url) in [
+        ("issuer", "", "rockstream", "https://issuer.example/jwks"),
+        (
+            "audience",
+            "https://issuer.example",
+            "",
+            "https://issuer.example/jwks",
+        ),
+        ("JWKS URL", "https://issuer.example", "rockstream", ""),
+    ] {
+        let storage = temp.path().join(format!("oidc-missing-{missing}"));
+        let address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let mut process = start_gateway_process(
+            temp.path(),
+            &storage,
+            address,
+            &cert_path,
+            &key_path,
+            "oidc",
+            None,
+            issuer,
+            audience,
+            jwks_url,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break status;
+            }
+            if tokio::net::TcpStream::connect(address).await.is_ok() || Instant::now() >= deadline {
+                process.0.kill().unwrap();
+                let status = process.0.wait().unwrap();
+                let mut stderr = String::new();
+                process
+                    .0
+                    .stderr
+                    .as_mut()
+                    .unwrap()
+                    .read_to_string(&mut stderr)
+                    .unwrap();
+                panic!("release process accepted missing OIDC {missing} ({status}): {stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut stderr = String::new();
+        process
+            .0
+            .stderr
+            .as_mut()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "unexpected startup status: {stderr}"
+        );
+        let correlation_id = stderr
+            .split("correlation_id=")
+            .nth(1)
+            .and_then(|value| value.split_whitespace().next())
+            .expect("startup diagnostic correlation id");
+        let normalized = stderr.replace(correlation_id, "<correlation_id>");
+        assert_eq!(
+            normalized.trim_end(),
+            "[RS-0002] config.invalid: Configuration error (detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) (correlation_id=<correlation_id> context=detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) next_steps: Check configuration file and CLI flags.\n  next steps: Configure the issuer, audience, and JWKS endpoint before starting the gateway."
+        );
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(!storage.exists(), "missing OIDC {missing} created storage");
+    }
+}
+
+#[tokio::test]
 async fn release_process_bootstraps_scram_after_empty_store_rejection() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
