@@ -2089,6 +2089,22 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         digest,
     )
     .unwrap();
+    let mut other_request = request.clone();
+    other_request.workload_name = "other_delegated_view".to_owned();
+    let wrong_digest = rockstream_control::delegation::request_digest(
+        &WorkerMessage::DeployWorkload(other_request),
+    )
+    .unwrap();
+    let wrong_request = signer
+        .issue(
+            actor.id,
+            actor.revision,
+            action,
+            scope.clone(),
+            Vec::new(),
+            wrong_digest,
+        )
+        .unwrap();
     let client = rockstream_runtime::data_plane::DataPlaneClient::new(address.to_string())
         .with_internal_tls(&pki.gateway_tls_config())
         .unwrap();
@@ -2106,6 +2122,14 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         .unwrap_err();
     assert_eq!(
         identity_denial.to_string(),
+        "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+    let replay_denial = client
+        .deploy_delegated(request.clone(), &wrong_request)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        replay_denial.to_string(),
         "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
     );
     let (signed_data, signature) = assertion.rsplit_once('.').unwrap();
@@ -2135,7 +2159,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_before);
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), audit_before.len() + 3);
+    assert_eq!(records.len(), audit_before.len() + 4);
     assert_eq!(&records[..audit_before.len()], audit_before.as_slice());
     let denial = &records[audit_before.len()];
     assert!(denial.event_id.starts_with("gateway-delegation:"));
@@ -2161,6 +2185,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     for rejected_identity in [
         &records[audit_before.len() + 1],
         &records[audit_before.len() + 2],
+        &records[audit_before.len() + 3],
     ] {
         assert!(rejected_identity
             .event_id
