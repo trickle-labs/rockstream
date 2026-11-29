@@ -508,7 +508,7 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
         )
         .await
         .unwrap();
-        let submitted = catalog(&db).await;
+        let mut submitted = catalog(&db).await;
         if action == 1 {
             let mut read = Box::pin(store.get_secret(11, "credentials"));
             let payload = HashMap::from([("token".to_owned(), "queued-secret".to_owned())]);
@@ -548,6 +548,7 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
             )
             .await
             .unwrap();
+            submitted = catalog(&db).await;
             db.close().await.unwrap();
         } else {
             objects.resume.notify_one();
@@ -581,7 +582,7 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
         assert_secrets(&store, &expected).await;
         assert_eq!(
             store.rotate_kek(replacement.clone(), "test").await.unwrap(),
-            2
+            expected.len()
         );
         assert_secrets(&store, &expected).await;
         drop(store);
