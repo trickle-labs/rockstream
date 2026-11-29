@@ -646,6 +646,37 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         String::from_utf8_lossy(&after_plaintext.stderr)
     );
 
+    let mut expected_transport_error =
+        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
+            RS_0003,
+            "management GetClusterStatus failed: Unknown error: transport error",
+            "Check the management endpoint, protocol compatibility, and server logs.",
+        ));
+    expected_transport_error.correlation_id.clear();
+    for (certificate, key) in [
+        (&pki.expired_cert_path, &pki.expired_key_path),
+        (&pki.untrusted_cert_path, &pki.untrusted_key_path),
+    ] {
+        let output = run_management_cli(
+            binary,
+            management_addr,
+            &pki,
+            certificate,
+            key,
+            None,
+            &["status"],
+        );
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"");
+        let mut error: CliErrorEnvelope = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            output.stderr,
+            format!("{}\n", serde_json::to_string_pretty(&error).unwrap()).as_bytes()
+        );
+        error.correlation_id.clear();
+        assert_eq!(error, expected_transport_error);
+    }
+
     let (worker_certificate, worker_key) = pki.worker_certs.get(&1).unwrap();
     let worker_management = run_management_cli(
         binary,
@@ -665,14 +696,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         format!("{}\n", serde_json::to_string_pretty(&worker_error).unwrap()).as_bytes()
     );
     worker_error.correlation_id.clear();
-    let mut expected_worker_error =
-        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
-            RS_0003,
-            "management GetClusterStatus failed: Unknown error: transport error",
-            "Check the management endpoint, protocol compatibility, and server logs.",
-        ));
-    expected_worker_error.correlation_id.clear();
-    assert_eq!(worker_error, expected_worker_error);
+    assert_eq!(worker_error, expected_transport_error);
 
     let admin_status = run_management_cli(
         binary,
@@ -1004,7 +1028,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         })
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(auth_failures.len(), 2);
+    assert_eq!(auth_failures.len(), 4);
     for record in &mut auth_failures {
         record.event_id = "<event-id>".to_owned();
         record.timestamp_ms = 1;
