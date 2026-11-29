@@ -4992,6 +4992,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "rdkafka",
+ "ring",
  "rockstream-connectors",
  "rockstream-control",
  "rockstream-docgen",
