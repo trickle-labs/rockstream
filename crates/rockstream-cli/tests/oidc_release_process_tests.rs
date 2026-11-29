@@ -9339,6 +9339,7 @@ async fn expired_and_wrong_ca_worker_certificates_are_rejected_by_release_contro
     for (index, (name, tls)) in [
         ("expired", pki.expired_worker_tls_config()),
         ("wrong-ca", pki.untrusted_worker_tls_config()),
+        ("role-only", pki.role_only_worker_tls_config()),
     ]
     .into_iter()
     .enumerate()
@@ -9351,10 +9352,17 @@ async fn expired_and_wrong_ca_worker_certificates_are_rejected_by_release_contro
         )
         .await
         {
-            Err(error) => assert!(
-                error.to_string().contains("RS-2411"),
-                "unexpected {name} certificate rejection: {error}"
-            ),
+            Err(error) => {
+                let expected_code = if name == "role-only" {
+                    "RS-2412"
+                } else {
+                    "RS-2411"
+                };
+                assert!(
+                    error.to_string().contains(expected_code),
+                    "unexpected {name} certificate rejection: {error}"
+                );
+            }
             Ok((client, handle)) => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 assert_eq!(
@@ -9400,12 +9408,12 @@ async fn expired_and_wrong_ca_worker_certificates_are_rejected_by_release_contro
             .iter()
             .filter(|event| event.action == "security.internal_mtls_denied")
             .count();
-        if denials == baseline.1.len() + 2 {
+        if denials == baseline.1.len() + 3 {
             break events;
         }
         assert!(
             Instant::now() < deadline,
-            "release process audit did not record both certificate denials: {events:?}"
+            "release process audit did not record all certificate denials: {events:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
@@ -9413,16 +9421,25 @@ async fn expired_and_wrong_ca_worker_certificates_are_rejected_by_release_contro
         .iter()
         .filter(|event| event.action == "security.internal_mtls_denied")
         .collect::<Vec<_>>();
-    assert_eq!(denials.len(), baseline.1.len() + 2);
+    assert_eq!(denials.len(), baseline.1.len() + 3);
     for denial in &denials[baseline.1.len()..] {
-        assert_eq!(denial.actor, "unknown");
-        assert!(denial.resource.starts_with("peer=127.0.0.1:"));
-        assert_eq!(denial.error_code.as_deref(), Some("RS-2411"));
-        assert!(denial
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with("TLS handshake failed: ")
-                && detail.ends_with(", error_code=RS-2411")));
+        if denial.error_code.as_deref() == Some("RS-2412") {
+            assert_eq!(denial.actor, "worker:worker");
+            assert!(denial.resource.starts_with("worker_id=worker-1, peer="));
+            assert_eq!(
+                denial.detail.as_deref(),
+                Some("node identity mismatch: cert=worker:worker, requested_worker_id=worker-1, error_code=RS-2412")
+            );
+        } else {
+            assert_eq!(denial.actor, "unknown");
+            assert!(denial.resource.starts_with("peer=127.0.0.1:"));
+            assert_eq!(denial.error_code.as_deref(), Some("RS-2411"));
+            assert!(denial
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("TLS handshake failed: ")
+                    && detail.ends_with(", error_code=RS-2411")));
+        }
     }
     assert_eq!(
         events
