@@ -11983,10 +11983,9 @@ impl GatewayHandler {
                 "filesystem" | "glue" | "rest" | "hive" | "ducklake"
             )
         {
-            return Ok(vec![create_sink_error_response(format!(
-                "[RS-4007] CREATE SINK catalog '{}' is invalid; expected filesystem|glue|rest|hive|ducklake. Next steps: {CREATE_SINK_NEXT_STEPS}",
-                parsed.catalog
-            ))]);
+            return Ok(vec![create_sink_error_response(
+                format!("[RS-4007] CREATE SINK catalog is invalid; expected filesystem|glue|rest|hive|ducklake. Next steps: {CREATE_SINK_NEXT_STEPS}")
+            )]);
         }
 
         let secret_reference = match parsed.secret.as_deref() {
@@ -23840,17 +23839,11 @@ fn parse_create_source_ddl(q: &str) -> Result<ParsedCreateSource, String> {
         "postgres_cdc" => matches!(format_str.as_str(), "pgoutput" | "wal2json"),
         "http_webhook" => matches!(format_str.as_str(), "json" | "csv"),
         _ => {
-            return Err(format!(
-                "[RS-4008] CREATE SOURCE type '{}' is invalid; expected kafka|s3|postgres_cdc|http_webhook. Next steps: {CREATE_SOURCE_NEXT_STEPS}",
-                source_type
-            ));
+            return Err(format!("[RS-4008] CREATE SOURCE type is invalid; expected kafka|s3|postgres_cdc|http_webhook. Next steps: {CREATE_SOURCE_NEXT_STEPS}"));
         }
     };
     if !allowed_format {
-        return Err(format!(
-            "[RS-4008] CREATE SOURCE format '{}' is invalid for type '{}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}",
-            format_str, source_type
-        ));
+        return Err(format!("[RS-4008] CREATE SOURCE format is invalid for the selected type. Next steps: {CREATE_SOURCE_NEXT_STEPS}"));
     }
     validate_typed_source_options(&source_type, &options)?;
 
