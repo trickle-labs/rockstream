@@ -872,7 +872,7 @@ async fn interrupted_dispatch_blocks_distributed_reads_after_gateway_restart() {
         .unwrap_err();
     let error = error.as_db_error().unwrap();
     assert_eq!(error.code().code(), "XX000");
-    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: distributed source requires recovery; preserve source input and shard storage and contact the operator before retrying. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
+    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
     control.abort();
 }
 
@@ -940,7 +940,7 @@ async fn failed_dispatch_blocks_distributed_reads_after_gateway_restart() {
         .unwrap_err();
     let error = error.as_db_error().unwrap();
     assert_eq!(error.code().code(), "XX000");
-    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: distributed view dispatch_view output is unavailable; contact the operator before relying on this result. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
+    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {

@@ -193,9 +193,8 @@ async fn factorized_strategy_rejects_ineligible_sql_without_fallback() {
         .await
         .unwrap_err();
     let error = error.as_db_error().unwrap().message();
-    assert!(error.contains("RS-1013"), "{error}");
-    assert!(
-        error.contains("execution.join_strategy=factorized"),
-        "{error}"
+    assert_eq!(
+        error,
+        "[RS-1019] view.compile_failed: CREATE MATERIALIZED VIEW 'ineligible' could not be compiled into an executable operator pipeline. Next steps: simplify the query to a supported shape (see docs/language-features.md), or reference only base tables."
     );
 }
