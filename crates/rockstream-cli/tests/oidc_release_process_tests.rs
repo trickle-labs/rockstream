@@ -74,6 +74,8 @@ const EXPIRED_JWK: &str = r#"{"kty":"RSA","use":"sig","kid":"expired-rsa","alg":
 const VALID_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QtcnNhIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImFsaWNlIiwiZXhwIjo0MTAyNDQ0ODAwfQ.MS2GUK9CGRv3nRBI7cjJiTAq5Uq7_TKUbwbnghcxnl8uTaV3hC3k1GXN2knEZ3W2R7ZtVgsvG085Qizuf4u6O0jJS-txM2uqUJg4M2q59OzV0nmDKmZBwqF_w0h63Vy4aO5tFrNkY-1F9fsMQ_WVBr1_Sid4aBZrcdhn3xVCQEnm7MRfD4U_tDLEyDeBeOYegJl5WDZDIwA8vmdCteyj80aqsnndyntqgTvCzBfwLZQKKwzoKNAMubKk-4npFishD19Hvmgbp0hX-ITc7DMTrszIb18oKq3AJOuCHiZ9kNsM2mwP-DVPlbcV6jQqHHosrfXAE0O7DdcaQqUkwB5mBQ";
 const EXPIRED_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImV4cGlyZWQtcnNhIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImFsaWNlIiwiZXhwIjoxfQ.IQQyH3YfHxrjR-D1EDGYWrWpSb4sOOspL9QnGWIlM1wSr6MylH49THIbGgsKZgFaJljCAE4Bcrh3XeP7gX6c2FJc7z2f5h-Dd1nDusH8sAIbSbsa98hK2IpoV9tHYzsggGXgTDdtmJ9hKwquUuk7r-dBrrp5xvZRUdKnzGA0yozUsOjC30PDBdNmy7dGz0WwgSSBY-iM27FA3sOhRmOOFv2bRFpWoqddHMTLLBJtJwuLGOBMGebaE2V-2mMoaQ4MKXYEhPIfR_mnEBAiR2KKufztlI_CxmaCwwHuEI9NTfwIHfDyLEmjwGlTbDSolKQ8dPpWX6Yx4X_vPzWoOaN7kQ";
 
+const FUTURE_NBF_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im5iZi1yc2EiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImFsaWNlIiwiZXhwIjo0MTAyNDQ0ODAwLCJuYmYiOjQxMDI0NDQ4MDF9.CFZFSbunkpyjKYJNa5oKkZXiPukwpM0zsNR47qGTtV-Gzw4MBsHlTWkTsz-wcA7SZcvm-hITo0z04LwbQnYNBVWpt_jBpfOAQNH-Yx5TtVY2rvon0uxk6t_h9UocmciNorWWUemU7jytDkfLUpk38FCoh-U9WFpbLpzUi4voBam9Ku-KO5yzG5GuP8hQ9jeE4pTz79fZ4VFMD7zSsgD1ttuP8uRW8lLVYc00mZU5QUqbk9mkZHDYOJeSg0iZgfLpwiblDAY3am_zX-xok8lEqhUQXpubZ1k7vjXjpAxfjcxpnL89ToUjNOXy6bbuWSQRMjbkop2cdcKECp6Edj9bgA";
+
 struct RunningGateway(Child);
 
 impl Drop for RunningGateway {
@@ -93,6 +95,12 @@ fn free_port() -> u16 {
 
 async fn serve_jwks(listener: TcpListener, requests: usize, transient_failures: usize) {
     let mut jwks: serde_json::Value = serde_json::from_str(TEST_JWKS).unwrap();
+    let mut not_before_jwk: serde_json::Value = serde_json::from_str(include_str!(
+        "../../rockstream-control/tests/fixtures/actor-assertion-test-public.jwk"
+    ))
+    .unwrap();
+    not_before_jwk["kid"] = "nbf-rsa".into();
+    jwks["keys"].as_array_mut().unwrap().push(not_before_jwk);
     jwks["keys"]
         .as_array_mut()
         .unwrap()
@@ -6420,6 +6428,16 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
             .message(),
         "[RS-2400] auth.unauthenticated: OIDC accepts only RS256 tokens. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
     );
+    let future_nbf_error =
+        oidc_authentication_error(address.port(), FUTURE_NBF_TOKEN, &client_tls).await;
+    assert_eq!(
+        future_nbf_error.as_db_error().unwrap().code().code(),
+        "28000"
+    );
+    assert_eq!(
+        future_nbf_error.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: OIDC token is not yet valid. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+    );
     drop(client);
     connection_task.abort();
     process.0.kill().unwrap();
@@ -6488,7 +6506,6 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         .await
         .unwrap();
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), 12);
     assert_eq!(records[0].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[0].outcome, SecurityAuditOutcome::Success);
     assert_eq!(records[1].action, SecurityAuditClass::GrantChange);
@@ -6527,18 +6544,6 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         assert_eq!(record.target, AuditField::Unknown);
     }
     let oversized_record = &records[8];
-    let event_id = oversized_record
-        .event_id
-        .strip_prefix("gateway-authn-")
-        .expect("oversized-token authentication audit ID");
-    assert_eq!(event_id.len(), 32);
-    assert!(u128::from_str_radix(event_id, 16).is_ok());
-    assert!(oversized_record.timestamp_ms > 0);
-    assert!(matches!(
-        &oversized_record.correlation,
-        AuditCorrelation::Observed(value)
-            if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
-    ));
     let mut normalized_oversized_record = oversized_record.clone();
     normalized_oversized_record.event_id = "gateway-authn:<32 hex>".to_owned();
     normalized_oversized_record.timestamp_ms = 0;
@@ -6561,11 +6566,38 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
             after_state: AuditField::NotApplicable,
         }
     );
+    let normalized_authentication_failures = records[4..]
+        .iter()
+        .map(|record| {
+            let event_id = record
+                .event_id
+                .strip_prefix("gateway-authn-")
+                .expect("authentication audit ID");
+            assert_eq!(event_id.len(), 32);
+            assert!(u128::from_str_radix(event_id, 16).is_ok());
+            assert!(record.timestamp_ms > 0);
+            assert!(matches!(
+                &record.correlation,
+                AuditCorrelation::Observed(value)
+                    if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+            ));
+            let mut normalized_record = record.clone();
+            normalized_record.event_id = "gateway-authn:<32 hex>".to_owned();
+            normalized_record.timestamp_ms = 0;
+            normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
+            normalized_record
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        normalized_authentication_failures,
+        vec![normalized_oversized_record.clone(); 9]
+    );
     let serialized_audit = serde_json::to_string(&records).unwrap();
     assert!(!serialized_audit.contains("bad-token"));
     assert!(!serialized_audit.contains(&exact_limit_token));
     assert!(!serialized_audit.contains(&oversized_token));
     assert!(!serialized_audit.contains(&wrong_algorithm_token));
+    assert!(!serialized_audit.contains(FUTURE_NBF_TOKEN));
 }
 
 async fn assert_oidc_startup_rejected_before_listening(
