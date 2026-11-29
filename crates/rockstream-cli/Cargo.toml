@@ -62,6 +62,7 @@ testcontainers-modules = { workspace = true, features = ["kafka"] }
 rdkafka.workspace = true
 tokio = { workspace = true }
 async-trait = { workspace = true }
+ring.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

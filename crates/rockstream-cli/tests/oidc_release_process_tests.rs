@@ -20,6 +20,7 @@ use rdkafka::{
     producer::{FutureProducer, FutureRecord},
     Message,
 };
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use rockstream_control::audit::FileAuditLog;
 use rockstream_control::management_store::{
     ManagementOperationStore, OperationKind, OperationStatus, OperationUpdate,
@@ -51,7 +52,7 @@ use rockstream_types::{
     ids::{DatabaseId, NamespaceId, OperatorId, PrincipalId, ShardId, WorkerId, WorkloadId},
     topology::{CapacityHeadroom, ControlMessage, NodeRole, WorkerMessage, WorkerRegistration},
 };
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use testcontainers::core::{ContainerPort, ExecCommand, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, Image, ImageExt};
@@ -63,6 +64,31 @@ use tokio::{
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 static RELEASE_PROCESS_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn independently_open_secret_envelope(
+    envelope: &rockstream_types::secret::EncryptedSecret,
+    passphrase: &str,
+) -> BTreeMap<String, String> {
+    fn open(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+        let unbound = UnboundKey::new(&AES_256_GCM, key).unwrap();
+        let key = LessSafeKey::new(unbound);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).unwrap();
+        let mut in_out = ciphertext.to_vec();
+        key.open_in_place(nonce, Aad::empty(), &mut in_out)
+            .unwrap()
+            .to_vec()
+    }
+
+    let kek: [u8; 32] = Sha256::digest(passphrase.as_bytes()).into();
+    assert_eq!(envelope.wrapped_dek.len(), NONCE_LEN + 32 + 16);
+    let dek = open(
+        &kek,
+        &envelope.wrapped_dek[..NONCE_LEN],
+        &envelope.wrapped_dek[NONCE_LEN..],
+    );
+    let dek: [u8; 32] = dek.try_into().unwrap();
+    serde_json::from_slice(&open(&dek, &envelope.nonce, &envelope.ciphertext)).unwrap()
+}
 
 #[path = "common/management_auth.rs"]
 mod management_auth;
@@ -8977,9 +9003,27 @@ async fn kafka_sasl_secret_rotation_preserves_multiview_checkpoints_and_other_co
     let envelope: rockstream_types::secret::EncryptedSecret =
         serde_json::from_slice(&envelope_bytes).unwrap();
     assert_eq!(envelope.name, "kafka_auth");
+    assert_eq!(
+        envelope.secret_type,
+        rockstream_types::secret::SecretType::SaslPlain
+    );
+    assert_eq!(envelope.kek_provider, "env");
     assert_eq!(envelope.metadata.version, 3);
-    assert!(!envelope.ciphertext.is_empty());
-    assert_eq!(envelope.nonce.len(), 12);
+    assert!(envelope.metadata.created_at > 0);
+    assert!(envelope.metadata.updated_at >= envelope.metadata.created_at);
+    assert_eq!(
+        envelope.metadata.source_refs,
+        vec!["rotating_orders".to_owned(), "rotating_out".to_owned()]
+    );
+    assert!(envelope.ciphertext.len() > 16);
+    assert_eq!(envelope.nonce.len(), NONCE_LEN);
+    assert_eq!(
+        independently_open_secret_envelope(&envelope, "release-test-kek"),
+        BTreeMap::from([
+            ("password".to_owned(), "final-pass".to_owned()),
+            ("username".to_owned(), "final".to_owned()),
+        ])
+    );
     for value in [
         b"old-pass".as_slice(),
         b"new-pass".as_slice(),
