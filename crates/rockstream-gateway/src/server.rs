@@ -15410,7 +15410,7 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(e) => {
+            Err(_) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
@@ -15419,14 +15419,18 @@ impl GatewayHandler {
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    e.to_string(),
+                                    "[RS-1012] Invalid DML syntax".to_owned(),
                                 ),
                             )))]);
                         }
                     }
                 } else {
                     return Ok(vec![promote_response(Response::Error(Box::new(
-                        ErrorInfo::new("ERROR".to_owned(), "42601".to_owned(), e.to_string()),
+                        ErrorInfo::new(
+                            "ERROR".to_owned(),
+                            "42601".to_owned(),
+                            "[RS-1012] Invalid DML syntax".to_owned(),
+                        ),
                     )))]);
                 }
             }
@@ -15750,7 +15754,7 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(e) => {
+            Err(_) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
@@ -15759,14 +15763,18 @@ impl GatewayHandler {
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    e.to_string(),
+                                    "[RS-1012] Invalid DML syntax".to_owned(),
                                 ),
                             )))]);
                         }
                     }
                 } else {
                     return Ok(vec![promote_response(Response::Error(Box::new(
-                        ErrorInfo::new("ERROR".to_owned(), "42601".to_owned(), e.to_string()),
+                        ErrorInfo::new(
+                            "ERROR".to_owned(),
+                            "42601".to_owned(),
+                            "[RS-1012] Invalid DML syntax".to_owned(),
+                        ),
                     )))]);
                 }
             }
