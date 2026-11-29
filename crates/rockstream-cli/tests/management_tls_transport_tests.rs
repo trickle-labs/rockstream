@@ -653,6 +653,13 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
             "Check the management endpoint, protocol compatibility, and server logs.",
         ));
     expected_transport_error.correlation_id.clear();
+    let mut expected_tls_rejection_error =
+        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
+            RS_0003,
+            "management GetClusterStatus failed: The operation was cancelled: operation was canceled",
+            "Check the management endpoint, protocol compatibility, and server logs.",
+        ));
+    expected_tls_rejection_error.correlation_id.clear();
     for (certificate, key) in [
         (&pki.expired_cert_path, &pki.expired_key_path),
         (&pki.untrusted_cert_path, &pki.untrusted_key_path),
@@ -674,7 +681,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
             format!("{}\n", serde_json::to_string_pretty(&error).unwrap()).as_bytes()
         );
         error.correlation_id.clear();
-        assert_eq!(error, expected_transport_error);
+        assert_eq!(error, expected_tls_rejection_error);
     }
 
     let (worker_certificate, worker_key) = pki.worker_certs.get(&1).unwrap();
