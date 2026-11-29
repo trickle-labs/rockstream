@@ -374,22 +374,31 @@ fn redact_secrets_text(input: &str) -> String {
 }
 
 fn contains_encoded_private_key(input: &str) -> bool {
-    if input.len() < 40 {
-        return false;
-    }
+    input
+        .split(|character: char| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '+' | '/')
+        })
+        .any(|candidate| {
+            if candidate.len() < 40 {
+                return false;
+            }
 
-    let mut decoded = [0; 64];
-    let mut reader = base64::read::DecoderReader::new(input.as_bytes(), &BASE64_STANDARD);
-    let Ok(len) = std::io::Read::read(&mut reader, &mut decoded) else {
-        return false;
-    };
-    let decoded = &decoded[..len];
-    decoded
-        .windows(b"-----BEGIN ".len())
-        .any(|window| window == b"-----BEGIN ")
-        && decoded
-            .windows(b"PRIVATE KEY-----".len())
-            .any(|window| window == b"PRIVATE KEY-----")
+            let mut decoded = [0; 64];
+            let mut reader = base64::read::DecoderReader::new(
+                candidate.as_bytes(),
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+            );
+            let Ok(len) = std::io::Read::read(&mut reader, &mut decoded) else {
+                return false;
+            };
+            let decoded = &decoded[..len];
+            decoded
+                .windows(b"-----BEGIN ".len())
+                .any(|window| window == b"-----BEGIN ")
+                && decoded
+                    .windows(b"PRIVATE KEY-----".len())
+                    .any(|window| window == b"PRIVATE KEY-----")
+        })
 }
 
 fn count_redaction_markers(input: &str, redacted: &str) -> usize {
@@ -639,6 +648,7 @@ mod duration_millis {
 mod tests {
     use super::*;
     use crate::error_code::{RS_2004, RS_2018};
+    use base64::Engine as _;
 
     fn correlation_id() -> Uuid {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
@@ -704,6 +714,12 @@ mod tests {
             redact_secrets(
                 "private_key=-----BEGIN PRIVATE KEY-----\nfixture key material\n-----END PRIVATE KEY-----"
             ),
+            "[REDACTED_PRIVATE_KEY_MATERIAL]"
+        );
+        let encoded_private_key = BASE64_STANDARD
+            .encode("-----BEGIN PRIVATE KEY-----\nfixture key material\n-----END PRIVATE KEY-----");
+        assert_eq!(
+            redact_secrets(&format!("upstream diagnostic: {encoded_private_key}")),
             "[REDACTED_PRIVATE_KEY_MATERIAL]"
         );
         assert_eq!(
