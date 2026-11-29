@@ -337,7 +337,7 @@ impl GatewayError {
             | Self::NotSupported(detail)
             | Self::ParseError(detail)
             | Self::PgWire(detail) => vec![("detail".to_string(), detail.clone())],
-            Self::Storage(error) => vec![("detail".to_string(), error.to_string())],
+            Self::Storage(_) => vec![("detail".to_string(), "[REDACTED]".to_string())],
             Self::Io(error) => vec![("detail".to_string(), error.to_string())],
             Self::IndexBackfillRowLimitExceeded {
                 index_name,
@@ -470,6 +470,25 @@ mod tests {
                 .render_json()
                 .replace(&correlation_id, "<correlation_id>"),
             r#"{"code":"RS-2026","correlation_id":"<correlation_id>","message":"Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED])","context":{"detail":"[REDACTED]"},"retry_after":null}"#
+        );
+    }
+
+    #[test]
+    fn storage_error_hides_unstructured_details() {
+        let error = GatewayError::Storage(rockstream_storage::StorageError::Unsupported(
+            "object store rejected s3://bucket/path?token=fixture-token".to_owned(),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "[RS-0003] storage.unavailable: Storage unavailable (detail=[REDACTED]) (correlation_id=<correlation_id> context=detail=[REDACTED]) next_steps: Verify storage directory permissions and disk space."
+        );
+        let occurrence = error.diagnostic_occurrence();
+        let correlation_id = occurrence.correlation_id.to_string();
+        assert_eq!(
+            occurrence
+                .render_json()
+                .replace(&correlation_id, "<correlation_id>"),
+            r#"{"code":"RS-0003","correlation_id":"<correlation_id>","message":"Storage unavailable (detail=[REDACTED])","context":{"detail":"[REDACTED]"},"retry_after":null}"#
         );
     }
 }
