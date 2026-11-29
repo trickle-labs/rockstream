@@ -493,7 +493,7 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
         let previous = Arc::new(EnvKekProvider::new([1; 32]));
         let replacement = Arc::new(EnvKekProvider::new([2; 32]));
         let store = Arc::new(test_secret_store(Some(db.clone()), previous.clone()));
-        let expected = seed(&store).await;
+        let mut expected = seed(&store).await;
         db.flush().await.unwrap();
         let before = catalog(&db).await;
         objects.action.store(action, Ordering::SeqCst);
@@ -508,17 +508,47 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
         )
         .await
         .unwrap();
-        let submitted = catalog(&db).await;
+        let mut submitted = catalog(&db).await;
         if action == 1 {
+            let mut read = Box::pin(store.get_secret(11, "credentials"));
+            let payload = HashMap::from([("token".to_owned(), "queued-secret".to_owned())]);
+            let mut create = Box::pin(store.create_secret(
+                33,
+                "credentials",
+                SecretType::BearerToken,
+                payload.clone(),
+                "test",
+            ));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert!(futures::poll!(create.as_mut()).is_pending());
             rotation.abort();
             assert!(rotation.await.unwrap_err().is_cancelled());
             objects.resume.notify_one();
+            let read_secret = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(read_secret, expected[&11]);
+            let metadata = tokio::time::timeout(std::time::Duration::from_secs(10), create)
+                .await
+                .unwrap()
+                .unwrap();
+            expected.insert(
+                33,
+                Secret {
+                    name: "credentials".to_owned(),
+                    secret_type: SecretType::BearerToken,
+                    payload,
+                    metadata,
+                },
+            );
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 assert_secrets(&store, &expected),
             )
             .await
             .unwrap();
+            submitted = catalog(&db).await;
             db.close().await.unwrap();
         } else {
             objects.resume.notify_one();
@@ -552,7 +582,7 @@ async fn submitted_rotation_survives_cancellation_and_wal_errors() {
         assert_secrets(&store, &expected).await;
         assert_eq!(
             store.rotate_kek(replacement.clone(), "test").await.unwrap(),
-            2
+            expected.len()
         );
         assert_secrets(&store, &expected).await;
         drop(store);
