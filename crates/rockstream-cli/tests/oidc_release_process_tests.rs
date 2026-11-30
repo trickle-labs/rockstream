@@ -2308,6 +2308,15 @@ async fn management_rejects_stale_grantor_revision_by_release_process() {
     .await;
     wait_for_gateway(&mut process.0, address).await;
     let mut management = wait_for_management_client(management_address, &pki).await;
+    // The server persists its authentication audit before serving RPCs. A
+    // transport connection alone can race that write with our direct catalog
+    // transaction, so wait for an authenticated response before recovery.
+    management
+        .get_cluster_status(GetClusterStatusRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+        })
+        .await
+        .unwrap();
     let store = rockstream_storage::build_runtime_object_store(
         &storage.join("gateway-shard"),
         "gateway-shard",
