@@ -360,6 +360,19 @@ impl SupportArtifactStore {
             .await
     }
 
+    pub async fn cleanup_expired_for_startup(
+        &self,
+        mut now_ms: impl FnMut() -> u64,
+    ) -> Result<(), ArtifactStoreError> {
+        match self.cleanup_expired(now_ms()).await {
+            Err(ArtifactStoreError::StorageUnavailable) => {
+                tokio::time::sleep(ARTIFACT_CLEANUP_INTERVAL).await;
+                self.cleanup_expired(now_ms()).await
+            }
+            result => result,
+        }
+    }
+
     async fn cleanup_expired_with_timeout(
         &self,
         now_ms: u64,
@@ -634,6 +647,7 @@ mod tests {
     #[derive(Debug)]
     struct FailingListStore {
         inner: Arc<InMemory>,
+        list_failures_remaining: std::sync::atomic::AtomicUsize,
     }
 
     impl std::fmt::Display for FailingListStore {
@@ -685,10 +699,22 @@ mod tests {
 
         fn list(
             &self,
-            _prefix: Option<&Path>,
+            prefix: Option<&Path>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
-            Box::pin(futures::stream::iter(vec![Err(listing_failure())]))
+            if self
+                .list_failures_remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |remaining| remaining.checked_sub(1),
+                )
+                .is_ok()
+            {
+                Box::pin(futures::stream::iter(vec![Err(listing_failure())]))
+            } else {
+                self.inner.list(prefix)
+            }
         }
 
         async fn list_with_delimiter(
@@ -721,13 +747,81 @@ mod tests {
     async fn artifact_cleanup_fails_closed_when_prefix_listing_is_unavailable() {
         let store = SupportArtifactStore::new(Arc::new(FailingListStore {
             inner: Arc::new(InMemory::new()),
+            list_failures_remaining: std::sync::atomic::AtomicUsize::new(2),
         }));
         store.initialize().await.unwrap();
 
+        let mut attempts = 0;
         assert_eq!(
-            store.cleanup_expired(1_000).await,
+            store
+                .cleanup_expired_for_startup(|| {
+                    attempts += 1;
+                    1_000
+                })
+                .await,
             Err(ArtifactStoreError::StorageUnavailable)
         );
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn startup_artifact_cleanup_retries_transient_listing_failure() {
+        let object_store = Arc::new(InMemory::new());
+        let failing_store = Arc::new(FailingListStore {
+            inner: object_store.clone(),
+            list_failures_remaining: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let store = SupportArtifactStore::new(failing_store.clone());
+        store.initialize().await.unwrap();
+
+        let expired_id = "expired".to_owned();
+        store
+            .insert(
+                expired_id.clone(),
+                PrincipalId(1),
+                PolicyScope::Cluster,
+                Arc::from(b"expired".to_vec()),
+                ArtifactExpiry { unix_ms: 2_000 },
+                1_000,
+            )
+            .await
+            .unwrap();
+        let ledger = store.read_ledger().await.unwrap().0;
+        let expired_path = store.artifact_path_with_generation(
+            &expired_id,
+            ledger
+                .object_generations
+                .get(&expired_id)
+                .map(String::as_str),
+        );
+        let orphan_id = "orphan".to_owned();
+        object_store
+            .put(&store.artifact_path(&orphan_id), b"orphan".to_vec().into())
+            .await
+            .unwrap();
+
+        failing_store
+            .list_failures_remaining
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut attempts = 0;
+        store
+            .cleanup_expired_for_startup(|| {
+                attempts += 1;
+                2_000 + attempts as u64 - 1
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert!(store.read_ledger().await.unwrap().0.artifacts.is_empty());
+        assert!(matches!(
+            object_store.get(&expired_path).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
+        assert!(matches!(
+            object_store.get(&store.artifact_path(&orphan_id)).await,
+            Err(ObjectStoreError::NotFound { .. })
+        ));
     }
 
     #[tokio::test]
