@@ -820,6 +820,10 @@ checks that replay leaves the complete deletion-correlated audit records
 unchanged. This security-catalog mutation does not change the coordinator,
 worker, lease, or epoch transitions modeled by M1–M7.
 
+The legacy ACL documentation clarification records that `AclStore` is
+in-memory and has no catalog reader or writer. It changes no coordinator,
+worker, lease, or epoch state transition and adds no formal guarantee.
+
 PR #420 (issue #400) completes the direct distributed execution path across
 `rockstream-control`, `rockstream-runtime`, `rockstream-storage`, and
 `rockstream-sql`. Control-plane `GetWorkloadTopology` exposes a versioned
