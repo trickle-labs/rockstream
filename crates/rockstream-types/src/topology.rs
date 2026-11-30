@@ -467,6 +467,13 @@ pub enum ControlMessage {
         /// The new cluster frontier epoch.
         epoch: u64,
     },
+    /// In-memory observation of a versioned, explicitly configured scope.
+    /// Never interpret this as a cluster-wide exchange garbage-collection fence.
+    ScopedFrontierObserved {
+        scope: String,
+        generation: crate::frontier::FrontierGeneration,
+        epoch: Option<crate::timestamp::Epoch>,
+    },
     /// A shard-lease request (or other leader-gated write) was rejected
     /// because this control node is not currently the Raft-elected
     /// control-plane leader (v0.45.2, M7-S2 leader-only write gating).
