@@ -530,7 +530,7 @@ impl ManagementService {
         match self.support_artifacts.initialize().await {
             Ok(()) => {
                 self.support_artifacts
-                    .cleanup_expired(Utc::now().timestamp_millis().max(1) as u64)
+                    .cleanup_expired_for_startup(|| Utc::now().timestamp_millis().max(1) as u64)
                     .await
                     .map_err(|error| {
                         io::Error::other(format!("management support artifact recovery: {error:?}"))
