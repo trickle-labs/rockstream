@@ -538,10 +538,15 @@ async fn worker_crash_after_durable_prepare_replays_exactly_on_replacement() {
     let in_flight = request.clone();
     // The explicit cached development path lets us pause a recipient before
     // its partial ACK without pausing the metadata authorization handshake.
-    let task = tokio::spawn(async move { sending.submit_delta_direct(in_flight).await });
+    let mut task = tokio::spawn(async move { sending.submit_delta_direct(in_flight).await });
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Ok(snapshot) = client.routing_diagnostics(workload).await {
+        if let Ok(Ok(snapshot)) = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            client.routing_diagnostics(workload),
+        )
+        .await
+        {
             if snapshot
                 .pending
                 .as_ref()
@@ -564,11 +569,23 @@ async fn worker_crash_after_durable_prepare_replays_exactly_on_replacement() {
     let mut victim = cluster.workers.remove(victim_index);
     victim.kill().unwrap();
     victim.wait().unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    if tokio::time::timeout(Duration::from_secs(10), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
     let replay_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         client.invalidate_topology(workload);
-        if client.submit_delta(request.clone()).await.is_ok() {
+        if tokio::time::timeout(
+            replay_deadline.saturating_duration_since(Instant::now()),
+            client.submit_delta(request.clone()),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+        {
             break;
         }
         assert!(

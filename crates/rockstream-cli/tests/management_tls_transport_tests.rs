@@ -268,6 +268,36 @@ async fn call_without_management_credentials(
     }
 }
 
+async fn assert_new_unknown_management_auth_failure(
+    catalog: &DurableCatalogStore,
+    observed_event_ids: &mut std::collections::HashSet<String>,
+    rejection: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        catalog.refresh().await.unwrap();
+        let new_failures = catalog
+            .list_security_audit_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| {
+                record.action == SecurityAuditClass::AuthenticationFailure
+                    && record.actor == AuditIdentity::Unknown
+                    && observed_event_ids.insert(record.event_id.clone())
+            })
+            .count();
+        if new_failures > 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{rejection} did not produce a new authentication-failure audit"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn management_cli_connects_to_mtls_service_and_reads_exact_status() {
     let pki = TestPki::generate();
@@ -597,6 +627,15 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     assert!(node.registered_at_ms > 0);
     assert_eq!(node.source_version, before_workers.source_version);
 
+    catalog.refresh().await.unwrap();
+    let prior_audit_event_ids = catalog
+        .list_security_audit_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.event_id)
+        .collect::<Vec<_>>();
+    let mut observed_auth_failure_ids = prior_audit_event_ids.iter().cloned().collect();
     assert!(
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -607,6 +646,12 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .is_err(),
         "management endpoint accepted a TLS client without credentials"
     );
+    assert_new_unknown_management_auth_failure(
+        &catalog,
+        &mut observed_auth_failure_ids,
+        "TLS without client credentials",
+    )
+    .await;
     let after_missing_credentials = run_management_cli(
         binary,
         management_addr,
@@ -631,6 +676,12 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .is_err(),
         "management endpoint accepted plaintext gRPC"
     );
+    assert_new_unknown_management_auth_failure(
+        &catalog,
+        &mut observed_auth_failure_ids,
+        "plaintext gRPC",
+    )
+    .await;
     let after_plaintext = run_management_cli(
         binary,
         management_addr,
@@ -645,6 +696,62 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         "valid management client failed after a plaintext request: {}",
         String::from_utf8_lossy(&after_plaintext.stderr)
     );
+
+    let mut expected_transport_error =
+        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
+            RS_0003,
+            "management GetClusterStatus failed: Unknown error: transport error",
+            "Check the management endpoint, protocol compatibility, and server logs.",
+        ));
+    expected_transport_error.correlation_id.clear();
+    let mut expected_tls_rejection_error =
+        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
+            RS_0003,
+            "management GetClusterStatus failed: The operation was cancelled: operation was canceled",
+            "Check the management endpoint, protocol compatibility, and server logs.",
+        ));
+    expected_tls_rejection_error.correlation_id.clear();
+    for (rejection, certificate, key) in [
+        (
+            "expired management certificate",
+            &pki.expired_cert_path,
+            &pki.expired_key_path,
+        ),
+        (
+            "untrusted management certificate",
+            &pki.untrusted_cert_path,
+            &pki.untrusted_key_path,
+        ),
+    ] {
+        let output = run_management_cli(
+            binary,
+            management_addr,
+            &pki,
+            certificate,
+            key,
+            None,
+            &["status"],
+        );
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, b"");
+        let mut error: CliErrorEnvelope = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            output.stderr,
+            format!("{}\n", serde_json::to_string_pretty(&error).unwrap()).as_bytes()
+        );
+        error.correlation_id.clear();
+        // TLS handshake failures surface through either exact transport envelope across runners.
+        assert!(
+            error == expected_tls_rejection_error || error == expected_transport_error,
+            "unexpected TLS rejection envelope: {error:?}"
+        );
+        assert_new_unknown_management_auth_failure(
+            &catalog,
+            &mut observed_auth_failure_ids,
+            rejection,
+        )
+        .await;
+    }
 
     let (worker_certificate, worker_key) = pki.worker_certs.get(&1).unwrap();
     let worker_management = run_management_cli(
@@ -665,14 +772,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         format!("{}\n", serde_json::to_string_pretty(&worker_error).unwrap()).as_bytes()
     );
     worker_error.correlation_id.clear();
-    let mut expected_worker_error =
-        CliErrorEnvelope::from_cli_error(&rockstream_cli::CliError::new(
-            RS_0003,
-            "management GetClusterStatus failed: Unknown error: transport error",
-            "Check the management endpoint, protocol compatibility, and server logs.",
-        ));
-    expected_worker_error.correlation_id.clear();
-    assert_eq!(worker_error, expected_worker_error);
+    assert_eq!(worker_error, expected_transport_error);
 
     let admin_status = run_management_cli(
         binary,
@@ -999,12 +1099,28 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     let mut auth_failures = audit
         .iter()
         .filter(|record| {
-            record.action == SecurityAuditClass::AuthenticationFailure
+            !prior_audit_event_ids.contains(&record.event_id)
+                && record.action == SecurityAuditClass::AuthenticationFailure
                 && record.actor == AuditIdentity::Unknown
         })
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(auth_failures.len(), 2);
+    assert!(
+        auth_failures.len() >= 4,
+        "expected authentication failure records for the rejected transport attempts"
+    );
+    assert!(auth_failures
+        .iter()
+        .all(|record| record.event_id.starts_with("management-authn-") && record.timestamp_ms > 0));
+    let event_ids = auth_failures
+        .iter()
+        .map(|record| record.event_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        event_ids.len(),
+        auth_failures.len(),
+        "authentication failure event IDs must be unique"
+    );
     for record in &mut auth_failures {
         record.event_id = "<event-id>".to_owned();
         record.timestamp_ms = 1;
@@ -1026,7 +1142,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
     };
     assert_eq!(
         auth_failures,
-        vec![unknown_failure.clone(), unknown_failure]
+        vec![unknown_failure.clone(); auth_failures.len()]
     );
 
     let mut rejected_node_identity = audit
