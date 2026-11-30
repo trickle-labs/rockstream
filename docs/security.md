@@ -154,6 +154,17 @@ For full assessor findings, verification records, and machine-readable audit met
 
 ### Gateway client authentication status
 
+| Endpoint | Identity and mode | Requirement or rejection rule | Owner |
+| --- | --- | --- | --- |
+| PostgreSQL wire gateway | `off` (unauthenticated), SCRAM-SHA-256, RS256 OIDC, or client-certificate mTLS | SCRAM needs an enabled login in the recovered principal store; OIDC needs issuer, audience, JWKS URL, and gateway TLS; mTLS needs gateway certificate, key, and client CA. MD5 is rejected. | [#301](https://github.com/trickle-labs/rockstream/issues/301), [#302](https://github.com/trickle-labs/rockstream/issues/302) |
+| Control-worker registration and leases | Internal mTLS with a verified control or worker node identity | Valid leaf/key, trusted roots, required client authentication, and the durable control security catalog. | [#303](https://github.com/trickle-labs/rockstream/issues/303) |
+| Worker-worker shuffle | Internal mTLS with a registered, healthy worker identity | Worker certificate must match its advertised ID; control must confirm current health and shard ownership. Plaintext is limited to explicit loopback development. | [#303](https://github.com/trickle-labs/rockstream/issues/303) |
+| Gateway-to-control SQL delegation | Internal mTLS plus an RS256 actor assertion for authenticated gateway modes | Dedicated signing key, matching control public JWK, shared deployment ID, exact control audience, and a 60-second maximum assertion lifetime. | [#302](https://github.com/trickle-labs/rockstream/issues/302), [#303](https://github.com/trickle-labs/rockstream/issues/303) |
+| Native management gRPC | mTLS CLI certificate mapped by SHA-256 fingerprint to an enabled principal | Recovered security catalog, enabled mTLS administrator, trusted client CA, and durable authentication audit. | [#302](https://github.com/trickle-labs/rockstream/issues/302), [#303](https://github.com/trickle-labs/rockstream/issues/303) |
+| Local support and audit CLI | Unavailable without durable actor and scope enforcement | These local routes fail closed; use authenticated management support artifacts or pgwire audit reads. | [#306](https://github.com/trickle-labs/rockstream/issues/306) |
+
+This matrix describes reachable implementation surfaces, not final v0.73 qualification. The assembled release evidence remains tracked by [#307](https://github.com/trickle-labs/rockstream/issues/307).
+
 The gateway supports unauthenticated `off`, RS256 OIDC bearer authentication,
 and client-certificate mTLS. OIDC requires `[auth].oidc_issuer`,
 `[auth].oidc_audience`, `[auth].oidc_jwks_url`, and gateway TLS certificate
