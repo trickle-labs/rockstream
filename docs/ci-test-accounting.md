@@ -214,9 +214,10 @@ Interpret the revision-bound JSON report as follows:
 - `graph_unaffected_pr_jobs`: jobs not reached by the declared Cargo graph,
   **not** proof of independence.
 - `review_candidate_pr_jobs` and `review_candidate_target_ids`: the smaller
-  investigation-only set drawn from workspace, crates, ops and storage/SQL
-  shards. Gateway, PostgreSQL differential, simulation, HA, oracle and
-  non-accounting qualification remain held regardless of the graph.
+  investigation-only set drawn from workspace, crates and ops shards.
+  Gateway, PostgreSQL differential, simulation, HA, oracle, storage/SQL and
+  non-accounting qualification remain held regardless of the graph. Storage/SQL
+  has a separate post-ack ENOSPC evidence step outside target accounting.
 - `hypothetical_retained_pr_jobs`: the accounting jobs remaining after this
   hypothetical selection, not the jobs actually executed.
 - `full_fallback` (or no report): no proposed omission. The report has no
@@ -243,3 +244,62 @@ separate analysis and negative controls before any omission is enabled.
 Measure candidate job execution minutes separately from workflow wall time;
 shadow reports alone do not establish latency savings. Review any future policy
 change with the maintainers and keep the existing fail-closed gate until then.
+ 
+### Compare shadow predictions to completed CI evidence
+
+The shadow report schema v2 records the PR head, actual tested candidate revision,
+repository, Actions run and attempt, raw test-policy digest, and the complete
+expected target/feature/service inventory for every accounted PR job. Execution
+accounting records the same run identity and policy digest. These are evidence
+joins, not new qualification gates.
+
+On a maintainer checkout with authenticated read access through GitHub CLI, collect
+one **completed primary PR CI run, first attempt only** into a new local directory:
+
+```sh
+python3 -B scripts/ci-impact-compare.py --run-id "$RUN_ID" --bundle "target/impact-$RUN_ID"
+```
+
+Reproduce the comparison from the saved JSON, without network access:
+
+```sh
+python3 -B scripts/ci-impact-compare.py --bundle "target/impact-$RUN_ID"
+python3 -B scripts/ci-impact-compare.test.py
+```
+
+The collector reads the run, all pages of attempt-specific job metadata, lane
+selection, shadow report and all eleven accounting artifacts. It neither starts
+a workflow nor changes remote state. Do not commit the raw evidence bundle: test
+accounting artifacts can contain captured diagnostic text. The comparison prints
+case IDs and counts, not captured test errors or logs. The initial implementation
+rejects reruns, including partial reruns, rather than mixing artifacts reused
+across attempts. Older reports lacking provenance and expired/missing evidence
+are inconclusive; keep the first-attempt bundle while artifacts are available.
+
+The JSON verdict is advisory:
+
+- `observed_green`: complete full-scope green CI with matching run, revision,
+  policy, target identities, features, services, unique case IDs and terminal
+  accounting totals. Known limitations are checked against the recorded policy
+  and counted separately from executed passes. This verifies consistency of
+  evidence, not an independent proof that libtest discovery or the test
+  assertions cover every possible dependency.
+- `counterexample`: a would-be deferred job actually failed and its accounting
+  evidence matches the selected run and expected targets. A job-level failure
+  can reflect infrastructure or reporting rather than a product regression;
+  inspect the recorded failed case IDs and distinguish these when triaging.
+  A valid counterexample remains visible even if another artifact is absent.
+- `inconclusive`: missing, stale, malformed, cancelled, unexpected or incomplete
+  evidence, unsupported run/attempt, or full CI not green. A failed job with
+  missing accounting is visible in the job status but is not a confirmed case
+  counterexample. No potential savings total is credited.
+- `no_proposal`: a conservative fallback or a complete observation with no
+  candidate jobs.
+
+Only a complete full green observation yields comparable whole-run execution
+seconds and hypothetical candidate-job seconds/fraction. These are observed
+occupied runner seconds, **not** queue time, billing, predicted wall-clock
+speedup, or proof that omitting the jobs is safe. Divide seconds by 60 for
+runner-minutes. The comparator is deliberately an operator-side, read-only
+tool: CI only runs its self-tests, with no new runner job or permissions.
+No workflow reads this verdict or uses it to authorize omissions.

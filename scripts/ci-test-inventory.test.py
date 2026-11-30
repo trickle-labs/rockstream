@@ -344,12 +344,16 @@ class GateSelfTests(unittest.TestCase):
                     return CompletedProcess(argv, returncode, "\n".join(map(json.dumps, events)), "")
 
                 out = root / "accounting.json"
-                with patch.object(gate, "ROOT", root), patch.object(gate, "run_cmd", side_effect=run), \
+                with patch.dict(gate.os.environ, {"GITHUB_REPOSITORY": "trickle-labs/rockstream",
+                                                  "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1",
+                                                  "GITHUB_SHA": "a" * 40}), \
+                     patch.object(gate, "ROOT", root), patch.object(gate, "run_cmd", side_effect=run), \
                      patch.object(gate, "build_artifacts", return_value={k: t["name"] for k, t in targets.items()}) as build, \
                      patch.object(gate.time, "monotonic", return_value=1), \
                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     code = gate.run_job("fixture", {package: {"manifest_path": str(root / "Cargo.toml")}},
-                                        targets, {k: "fixture" for k in targets}, policy, out)
+                                        targets, {k: "fixture" for k in targets}, policy, out,
+                                        policy_sha256="b" * 64)
                 self.assertEqual(build.call_args.args[2], ["testcontainers"])
                 self.assertEqual(calls, [
                     ["wire_tests", "--list"],
@@ -358,6 +362,10 @@ class GateSelfTests(unittest.TestCase):
                     ["conformance_doc_tests", "-Z", "unstable-options", "--format", "json", "--report-time", "--test-threads=1"],
                 ])
                 result = json.loads(out.read_text())
+                self.assertEqual({k: result[k] for k in ("revision", "repository", "run_id", "run_attempt", "policy_sha256")}, {
+                    "revision": "a" * 40, "repository": "trickle-labs/rockstream",
+                    "run_id": "7", "run_attempt": "1", "policy_sha256": "b" * 64,
+                })
                 self.assertEqual(result["status"], expected_status)
                 self.assertEqual(code, int(expected_status == "failed"))
                 self.assertEqual(result["targets"][0]["tests"], [{

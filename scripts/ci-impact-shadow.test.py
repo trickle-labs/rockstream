@@ -198,6 +198,23 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(report["hypothetical_retained_pr_jobs"], sorted(self.jobs))
         self.assertEqual(report["changes"], [{"status": "M", "path": "crates/core/src/lib.rs"}])
 
+    def test_expected_context_and_storage_safety_hold(self):
+        policy = {"jobs": {"pr-ops": {"features": ["default"], "services": ["docker"],
+                                       "package_features": {"ops": ["special"]}},
+                            "pr-storage-sql": {"features": [], "services": ["docker"]}}}
+        self.assertEqual(impact.expected_pr_targets({
+            "pr-ops": ["ops/test:ops", "other/lib:other"],
+            "pr-storage-sql": ["core/lib:core"],
+        }, policy), {
+            "pr-ops": {"ops/test:ops": {"features": ["special"], "services": ["docker"]},
+                       "other/lib:other": {"features": ["default"], "services": ["docker"]}},
+            "pr-storage-sql": {"core/lib:core": {"features": [], "services": ["docker"]}},
+        })
+        result = self.analyze([("M", "crates/gateway/src/lib.rs")])
+        self.assertIn("pr-storage-sql", result["graph_unaffected_pr_jobs"])
+        self.assertNotIn("pr-storage-sql", result["review_candidate_pr_jobs"])
+        self.assertIn("pr-storage-sql", result["hypothetical_retained_pr_jobs"])
+
     def test_malformed_git_records(self):
         for raw in (b"", b"M\0x", b"M\0", b"M\0x\0A\0x\0"):
             with self.subTest(raw=raw), self.assertRaises(impact.FullFallback):

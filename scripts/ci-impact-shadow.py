@@ -14,7 +14,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 # Investigation candidates only. All other accounted PR jobs are held, including
 # gateway, differential, simulation, HA and oracle cross-system safety coverage.
-REVIEW_POOL = {"pr-workspace", "pr-crates", "pr-ops", "pr-storage-sql"}
+# Storage/SQL also produces independent post-ack ENOSPC evidence outside accounting.
+REVIEW_POOL = {"pr-workspace", "pr-crates", "pr-ops"}
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -189,9 +190,25 @@ def job_targets_from_inventory(metadata, policy, inventory):
             for job, spec in policy["jobs"].items() if spec["tier"] == "pull_request"}
 
 
-def run_report(base, revision, out, event):
-    report = {"schema_version": 1, "mode": "shadow", "qualification_changed": False,
+def expected_pr_targets(targets, policy):
+    """Record every accounted PR target with its declared feature/service context."""
+    result = {}
+    for job, ids in sorted(targets.items()):
+        spec = policy["jobs"][job]
+        result[job] = {
+            key: {"features": spec.get("package_features", {}).get(key.split("/", 1)[0], spec.get("features", [])),
+                  "services": spec.get("services", [])}
+            for key in sorted(ids)
+        }
+    return result
+
+
+def run_report(base, revision, out, event, head_revision=None):
+    report = {"schema_version": 2, "mode": "shadow", "qualification_changed": False,
               "all_non_accounting_checks_retained": True, "event": event,
+              "repository": os.environ.get("GITHUB_REPOSITORY"),
+              "run_id": os.environ.get("GITHUB_RUN_ID"), "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+              "head_revision": head_revision,
               "base": base, "revision": revision, "changes": [], "policy_sha256": None,
               "all_accounted_pr_jobs": None}
     jobs = None
@@ -213,7 +230,10 @@ def run_report(base, revision, out, event):
         if git(ROOT, "rev-parse", "HEAD").decode().strip() != revision or git(
                 ROOT, "status", "--porcelain", "-z", "--untracked-files=all"):
             raise FullFallback("checkout_changed_during_analysis")
-        report.update(analyze(ROOT, changes, metadata, targets))
+        prediction = analyze(ROOT, changes, metadata, targets)
+        report["expected_pr_targets"] = expected_pr_targets(targets, policy)
+        report["known_limitations"] = policy["known_limitations"]
+        report.update(prediction)
     except FullFallback as exc:
         report.update(fallback(str(exc), jobs))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
@@ -233,13 +253,15 @@ def main():
     args = parser.parse_args()
     event = os.environ.get("GITHUB_EVENT_NAME", "local")
     base, revision = args.base, args.revision
+    head_revision = None
     if event == "pull_request":
         try:
-            base = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]["base"]["sha"]
+            pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+            base, head_revision = pr["base"]["sha"], pr["head"]["sha"]
             revision = os.environ["GITHUB_SHA"]
         except (OSError, ValueError, KeyError, TypeError):
-            base, revision = None, None
-    run_report(base, revision, args.out, event)
+            base, revision, head_revision = None, None, None
+    run_report(base, revision, args.out, event, head_revision)
 
 
 if __name__ == "__main__":
