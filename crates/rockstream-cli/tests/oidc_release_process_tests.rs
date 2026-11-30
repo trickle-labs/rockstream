@@ -2038,6 +2038,17 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../rockstream-control/tests/fixtures");
     let assertion_public_key = fixtures.join("actor-assertion-test-public.jwk");
     let assertion_private_key = fixtures.join("actor-assertion-test-key.pem");
+    let action = SecurityAction::ViewAuthor;
+    let scope = PolicyScope::Resource {
+        namespace: "public".to_owned(),
+        kind: ResourceKind::View,
+        name: "delegated_view".to_owned(),
+    };
+    let revoked_scope = PolicyScope::Resource {
+        namespace: "public".to_owned(),
+        kind: ResourceKind::View,
+        name: "revoked_view".to_owned(),
+    };
     let actor = SecurityPrincipal {
         format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
         id: PrincipalId(2),
@@ -2047,7 +2058,16 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         login_methods: vec![LoginMethod::Service {
             service_id: "release-test-actor".to_owned(),
         }],
-        preset_grants: Vec::new(),
+        preset_grants: vec![
+            ScopedPresetGrant {
+                preset: PermissionPreset::Builder,
+                scope: scope.clone(),
+            },
+            ScopedPresetGrant {
+                preset: PermissionPreset::Builder,
+                scope: revoked_scope.clone(),
+            },
+        ],
         scoped_grants: Vec::new(),
     };
     let mut config = rockstream_types::config::NodeConfig::default();
@@ -2060,10 +2080,12 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     .unwrap();
 
     let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut process = start_delegated_control_process(
+    let management_address: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_delegated_control_process_with_management_address(
         temp.path(),
         &storage,
-        address,
+        (address, management_address),
         &pki,
         Some(actor.clone()),
         false,
@@ -2082,7 +2104,15 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         .unwrap();
     let mut principals_before = catalog.list_security_principals().await.unwrap();
     principals_before.sort_by_key(|principal| principal.id);
-    let audit_before = catalog.list_security_audit_records().await.unwrap();
+    assert!(principals_before.contains(&actor));
+    assert!(rockstream_control::authorization::allows(
+        &actor, action, &scope
+    ));
+    assert!(rockstream_control::authorization::allows(
+        &actor,
+        action,
+        &revoked_scope
+    ));
 
     let request = DeploymentRequest {
         version: DEPLOYMENT_DESCRIPTOR_VERSION,
@@ -2101,12 +2131,6 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         routing_columns: Default::default(),
     };
     let message = WorkerMessage::DeployWorkload(request.clone());
-    let action = SecurityAction::ViewAuthor;
-    let scope = PolicyScope::Resource {
-        namespace: "public".to_owned(),
-        kind: ResourceKind::View,
-        name: "delegated_view".to_owned(),
-    };
     let secret_allowance = PolicyScope::Secret {
         namespace: "public".to_owned(),
         name: "kafka".to_owned(),
@@ -2128,6 +2152,12 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
             digest,
         )
         .unwrap();
+    let mut revoked_request = request.clone();
+    revoked_request.workload_name = "revoked_view".to_owned();
+    let revoked_digest = rockstream_control::delegation::request_digest(
+        &WorkerMessage::DeployWorkload(revoked_request.clone()),
+    )
+    .unwrap();
     let wrong_deployment = rockstream_control::delegation::ActorAssertionSigner::from_pkcs8_pem(
         &assertion_private_key,
         "another-deployment",
@@ -2158,6 +2188,96 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
             wrong_digest,
         )
         .unwrap();
+
+    let mut management = wait_for_management_client(management_address, &pki).await;
+    let grant_operation_id = uuid::Uuid::new_v4().to_string();
+    let grant_operation = management
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: actor.id.0,
+            expected_revision: actor.revision,
+            expected_grantor_revision: 1,
+            idempotency_key: grant_operation_id.clone(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "builder".to_owned(),
+                scope_json: serde_json::to_string(&scope).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(grant_operation.operation_id, grant_operation_id);
+    assert_eq!(grant_operation.kind, "security_principal_grants");
+    assert_eq!(grant_operation.state, "succeeded");
+    assert_eq!(grant_operation.progress, "100%");
+    assert_eq!(grant_operation.phase, "security_policy_committed");
+    assert_eq!(grant_operation.error_code, "");
+    assert!(grant_operation.next_steps.is_empty());
+    assert_eq!(
+        grant_operation.source_version,
+        format!("operation-record:{MANAGEMENT_OPERATION_RECORD_VERSION}")
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(&grant_operation.started_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&grant_operation.updated_at).is_ok());
+    let expected_builder_permissions = [
+        SecurityAction::MetadataInspect,
+        SecurityAction::DataRead,
+        SecurityAction::DataSubscribe,
+        SecurityAction::DataWrite,
+        SecurityAction::ViewAuthor,
+        SecurityAction::TableCreate,
+        SecurityAction::SourceLifecycle,
+        SecurityAction::WorkloadChange,
+        SecurityAction::SchemaCreate,
+    ]
+    .into_iter()
+    .map(|action| serde_json::json!({"action": action, "scope": scope.clone()}))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&grant_operation.result_json).unwrap(),
+        serde_json::json!({
+            "principal_id": actor.id.0,
+            "revision": actor.revision + 1,
+            "preset_grants": [{"preset": "builder", "scope": scope.clone()}],
+            "scoped_grants": [],
+            "effective_permissions": expected_builder_permissions,
+        })
+    );
+
+    catalog.refresh().await.unwrap();
+    let updated_actor = catalog
+        .get_security_principal(actor.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_actor.revision, actor.revision + 1);
+    assert!(rockstream_control::authorization::allows(
+        &updated_actor,
+        action,
+        &scope
+    ));
+    assert!(!rockstream_control::authorization::allows(
+        &updated_actor,
+        action,
+        &revoked_scope
+    ));
+    let revoked_assertion = signer
+        .issue(
+            actor.id,
+            updated_actor.revision,
+            action,
+            revoked_scope.clone(),
+            Vec::new(),
+            revoked_digest,
+        )
+        .unwrap();
+    let mut principals_after_policy_change = catalog.list_security_principals().await.unwrap();
+    principals_after_policy_change.sort_by_key(|principal| principal.id);
+    let audit_before = catalog.list_security_audit_records().await.unwrap();
+
     let client = rockstream_runtime::data_plane::DataPlaneClient::new(address.to_string())
         .with_internal_tls(&pki.gateway_tls_config())
         .unwrap();
@@ -2167,6 +2287,14 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         .unwrap_err();
     assert_eq!(
         policy_denial.to_string(),
+        "RS-2401: asserted user actor is no longer authorized for this operation and scope; Request elevated RBAC role from an admin or contact the namespace owner"
+    );
+    let revocation_denial = client
+        .deploy_delegated(revoked_request, &revoked_assertion)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        revocation_denial.to_string(),
         "RS-2401: asserted user actor is no longer authorized for this operation and scope; Request elevated RBAC role from an admin or contact the namespace owner"
     );
     let identity_denial = client
@@ -2210,35 +2338,39 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         .unwrap();
     let mut principals_after = recovered.list_security_principals().await.unwrap();
     principals_after.sort_by_key(|principal| principal.id);
-    assert_eq!(principals_after, principals_before);
+    assert_eq!(principals_after, principals_after_policy_change);
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), audit_before.len() + 4);
+    assert_eq!(records.len(), audit_before.len() + 5);
     assert_eq!(&records[..audit_before.len()], audit_before.as_slice());
-    let denial = &records[audit_before.len()];
-    assert!(denial.event_id.starts_with("gateway-delegation:"));
-    assert!(denial.timestamp_ms > 0);
-    assert_eq!(
-        denial,
-        &SecurityAuditRecord {
-            format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
-            event_id: denial.event_id.clone(),
-            timestamp_ms: denial.timestamp_ms,
-            actor: AuditIdentity::Verified(actor.id.to_string()),
-            target: AuditField::Known(format!("{action:?}")),
-            scope: AuditField::Known(format!("{scope:?}")),
-            action: SecurityAuditClass::AuthorizationDenial,
-            outcome: SecurityAuditOutcome::Denied,
-            correlation: AuditCorrelation::Unknown,
-            operation_id: AuditField::NotApplicable,
-            policy_revision: AuditField::Known(actor.revision),
-            before_state: AuditField::NotApplicable,
-            after_state: AuditField::NotApplicable,
-        }
-    );
+    for (denial, denied_scope) in [
+        (&records[audit_before.len()], &scope),
+        (&records[audit_before.len() + 1], &revoked_scope),
+    ] {
+        assert!(denial.event_id.starts_with("gateway-delegation:"));
+        assert!(denial.timestamp_ms > 0);
+        assert_eq!(
+            denial,
+            &SecurityAuditRecord {
+                format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: denial.event_id.clone(),
+                timestamp_ms: denial.timestamp_ms,
+                actor: AuditIdentity::Verified(actor.id.to_string()),
+                target: AuditField::Known(format!("{action:?}")),
+                scope: AuditField::Known(format!("{denied_scope:?}")),
+                action: SecurityAuditClass::AuthorizationDenial,
+                outcome: SecurityAuditOutcome::Denied,
+                correlation: AuditCorrelation::Unknown,
+                operation_id: AuditField::NotApplicable,
+                policy_revision: AuditField::Known(actor.revision + 1),
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            }
+        );
+    }
     for rejected_identity in [
-        &records[audit_before.len() + 1],
         &records[audit_before.len() + 2],
         &records[audit_before.len() + 3],
+        &records[audit_before.len() + 4],
     ] {
         assert!(rejected_identity
             .event_id

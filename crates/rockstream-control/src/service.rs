@@ -5744,7 +5744,9 @@ async fn authorize_gateway_actor_assertion(
         )
         .await;
     };
-    if !crate::authorization::allows(&principal, expected_action, &expected_scope) {
+    if claims.policy_revision() != principal.revision
+        || !crate::authorization::allows(&principal, expected_action, &expected_scope)
+    {
         return reject_gateway_actor_assertion(
             context,
             RS_2401,

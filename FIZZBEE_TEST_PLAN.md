@@ -797,6 +797,15 @@ the raw message. `client::data_plane_tests::invalid_control_message_log_has_exac
 asserts the complete log record. No coordinator or worker state transitions
 change, so the existing model assumptions remain unchanged.
 
+PR #544 (issue #303) also requires a delegated actor assertion's signed policy
+revision to match the current persisted principal revision before checking its
+grants. Stale assertions are denied and durably audited; this authorization
+check does not change coordinator, worker, lease, or epoch transitions, so
+M1–M7 do not model it. The release-process regression
+`delegated_actor_policy_is_rechecked_by_release_control_process` checks a
+previously allowed assertion after a grant revision change and verifies the
+denial audit and principal state after restart.
+
 PR #477 (issue #302) adds management creation of scoped service principals.
 The request requires cluster grant-management authority, the reviewed grantor
 revision, and a canonical UUID bound to the request fingerprint; the durable
