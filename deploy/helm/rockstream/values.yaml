@@ -49,6 +49,7 @@ gateway:
   replicas: 2
   port: 5432
   managementPort: 9090
+  topologySpreadConstraints: []
   autoscaling:
     enabled: true
     minReplicas: 1
@@ -66,6 +67,7 @@ worker:
   replicas: 2
   port: 9100
   managementPort: 9090
+  topologySpreadConstraints: []
   storageSize: 50Gi
   autoscaling:
     enabled: false
@@ -84,6 +86,7 @@ control:
   replicas: 3
   port: 9200
   managementPort: 9090
+  topologySpreadConstraints: []
   storageSize: 20Gi
   resources:
     requests:

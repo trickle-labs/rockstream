@@ -704,7 +704,7 @@ mod tests {
         {
             if self
                 .list_failures_remaining
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::Relaxed,
                     std::sync::atomic::Ordering::Relaxed,
                     |remaining| remaining.checked_sub(1),

@@ -792,7 +792,8 @@ impl ScopedFrontiers {
         let mut scopes = BTreeMap::new();
         let mut shards = std::collections::BTreeSet::new();
         for membership in memberships {
-            if membership.scope.trim().is_empty() || membership.scope.len() > MAX_FRONTIER_SCOPE_BYTES
+            if membership.scope.trim().is_empty()
+                || membership.scope.len() > MAX_FRONTIER_SCOPE_BYTES
             {
                 return Err(ScopedFrontierError::InvalidScope);
             }
@@ -845,7 +846,10 @@ impl ScopedFrontiers {
         scope: &str,
         generation: FrontierGeneration,
     ) -> Result<&FrontierAggregator, AggregatorError> {
-        let aggregator = self.scopes.get(scope).ok_or(AggregatorError::ScopeMismatch)?;
+        let aggregator = self
+            .scopes
+            .get(scope)
+            .ok_or(AggregatorError::ScopeMismatch)?;
         let inner = aggregator.inner.lock();
         let membership = inner
             .membership
@@ -1848,7 +1852,10 @@ mod scoped_frontier_tests {
         let a = FrontierGeneration(1);
         let b = FrontierGeneration(5);
         assert_eq!(
-            registry.ingest_report(report("db-a", 1, 1, 12)).unwrap().epoch,
+            registry
+                .ingest_report(report("db-a", 1, 1, 12))
+                .unwrap()
+                .epoch,
             None
         );
         assert_eq!(
@@ -1856,16 +1863,25 @@ mod scoped_frontier_tests {
             vec![ShardId(2)]
         );
         assert_eq!(
-            registry.ingest_report(report("db-b", 5, 3, 2)).unwrap().epoch,
+            registry
+                .ingest_report(report("db-b", 5, 3, 2))
+                .unwrap()
+                .epoch,
             None
         );
         assert_eq!(
-            registry.ingest_report(report("db-a", 1, 2, 10)).unwrap().epoch,
+            registry
+                .ingest_report(report("db-a", 1, 2, 10))
+                .unwrap()
+                .epoch,
             Some(10)
         );
         assert_eq!(registry.status("db-b", b).unwrap().observation.epoch, None);
         assert_eq!(
-            registry.ingest_report(report("db-b", 5, 4, 3)).unwrap().epoch,
+            registry
+                .ingest_report(report("db-b", 5, 4, 3))
+                .unwrap()
+                .epoch,
             Some(2)
         );
         assert_eq!(
@@ -1877,10 +1893,16 @@ mod scoped_frontier_tests {
             vec![ShardId(3)]
         );
         assert_eq!(
-            registry.ingest_report(report("db-a", 1, 2, 15)).unwrap().epoch,
+            registry
+                .ingest_report(report("db-a", 1, 2, 15))
+                .unwrap()
+                .epoch,
             Some(12)
         );
-        assert_eq!(registry.status("db-b", b).unwrap().observation.epoch, Some(2));
+        assert_eq!(
+            registry.status("db-b", b).unwrap().observation.epoch,
+            Some(2)
+        );
     }
 
     #[test]
@@ -1963,12 +1985,18 @@ mod scoped_frontier_tests {
         assert!(next.ingest_report(report("a", 1, 1, 20)).is_err());
         next.ingest_report(report("a", 2, 1, 20)).unwrap();
         assert_eq!(
-            next.status("a", FrontierGeneration(2)).unwrap().observation.epoch,
+            next.status("a", FrontierGeneration(2))
+                .unwrap()
+                .observation
+                .epoch,
             None
         );
         next.ingest_report(report("a", 2, 2, 10)).unwrap();
         assert_eq!(
-            next.status("a", FrontierGeneration(2)).unwrap().observation.epoch,
+            next.status("a", FrontierGeneration(2))
+                .unwrap()
+                .observation
+                .epoch,
             Some(10)
         );
     }
@@ -2000,9 +2028,11 @@ mod scoped_frontier_tests {
             Err(ScopedFrontierError::DuplicateShard(ShardId(1)))
         ));
         assert!(matches!(
-            ScopedFrontiers::new(
-                (0..=MAX_FRONTIER_SCOPES).map(|scope| membership(&scope.to_string(), 1, &[]))
-            ),
+            ScopedFrontiers::new((0..=MAX_FRONTIER_SCOPES).map(|scope| membership(
+                &scope.to_string(),
+                1,
+                &[]
+            ))),
             Err(ScopedFrontierError::Capacity)
         ));
     }

@@ -55,6 +55,7 @@ verify-protocol:
 	fizz formal/m4_self_fencing.fizz
 	fizz formal/m6_shard_migration.fizz
 	fizz formal/m7_control_plane_ha.fizz
+	fizz formal/m8_scoped_frontier.fizz
 
 # Run formal verification specs at relaxed pre-release bounds (DC.4).
 # Widens coverage beyond CI-fast minimums: NUM_WORKERS=3, NUM_SHARDS=3, MAX_EPOCH=4.
