@@ -179,10 +179,10 @@ impl std::fmt::Display for GatewayError {
                 "[RS-2060] write.epoch_exhausted: commit epoch reached u64::MAX. next_steps: create a new shard before retrying.",
             );
         }
-        if let Self::QueryTimeExecutionFailed { detail } = self {
+        if matches!(self, Self::QueryTimeExecutionFailed { .. }) {
             return write!(
                 f,
-                "[RS-2026] query.query_time_execution_failed: query-time execution failed: {detail}. next_steps: {}",
+                "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: {}",
                 ErrorDescriptor::lookup(ErrorCode::new(2026))
                     .map(|descriptor| descriptor.default_next_steps.as_str())
                     .unwrap_or("Retry after simplifying the query."),
@@ -330,12 +330,14 @@ impl GatewayError {
                 ("row_limit".to_string(), row_limit.to_string()),
                 ("byte_limit".to_string(), byte_limit.to_string()),
             ],
-            Self::QueryTimeExecutionFailed { detail }
-            | Self::ReadOverloaded { reason: detail }
+            Self::QueryTimeExecutionFailed { .. } => {
+                vec![("detail".to_string(), "[REDACTED]".to_string())]
+            }
+            Self::ReadOverloaded { reason: detail }
             | Self::NotSupported(detail)
             | Self::ParseError(detail)
             | Self::PgWire(detail) => vec![("detail".to_string(), detail.clone())],
-            Self::Storage(error) => vec![("detail".to_string(), error.to_string())],
+            Self::Storage(_) => vec![("detail".to_string(), "[REDACTED]".to_string())],
             Self::Io(error) => vec![("detail".to_string(), error.to_string())],
             Self::IndexBackfillRowLimitExceeded {
                 index_name,
@@ -448,6 +450,52 @@ mod tests {
             e.to_string().contains('3') && e.to_string().contains('2'),
             "expected counts in: {}",
             e
+        );
+    }
+
+    #[test]
+    fn query_time_execution_error_hides_unstructured_details() {
+        let error = GatewayError::QueryTimeExecutionFailed {
+            detail: "DataFusion rejected SQL literal 'fixture-sql-secret' with token=fixture-token"
+                .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
+        );
+        let occurrence = error.diagnostic_occurrence();
+        let correlation_id = occurrence.correlation_id.to_string();
+        assert_eq!(
+            occurrence
+                .render_json()
+                .replace(&correlation_id, "<correlation_id>"),
+            r#"{"code":"RS-2026","correlation_id":"<correlation_id>","message":"Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED])","context":{"detail":"[REDACTED]"},"retry_after":null}"#
+        );
+    }
+
+    #[test]
+    fn storage_error_hides_unstructured_details() {
+        let error = GatewayError::Storage(rockstream_storage::StorageError::Unsupported(
+            "object store rejected s3://bucket/path?token=fixture-token".to_owned(),
+        ));
+        let display = error.to_string();
+        let correlation_id = display
+            .split_once("correlation_id=")
+            .and_then(|(_, value)| value.split_once(" context="))
+            .map(|(id, _)| id)
+            .expect("storage display must include a correlation ID");
+        assert!(Uuid::parse_str(correlation_id).is_ok());
+        assert_eq!(
+            display.replace(correlation_id, "<correlation_id>"),
+            "[RS-0003] storage.unavailable: Storage unavailable (detail=[REDACTED]) (correlation_id=<correlation_id> context=detail=[REDACTED]) next_steps: Verify storage directory permissions and disk space."
+        );
+        let occurrence = error.diagnostic_occurrence();
+        let correlation_id = occurrence.correlation_id.to_string();
+        assert_eq!(
+            occurrence
+                .render_json()
+                .replace(&correlation_id, "<correlation_id>"),
+            r#"{"code":"RS-0003","correlation_id":"<correlation_id>","message":"Storage unavailable (detail=[REDACTED])","context":{"detail":"[REDACTED]"},"retry_after":null}"#
         );
     }
 }

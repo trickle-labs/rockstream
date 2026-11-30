@@ -1,0 +1,83 @@
+name: Rust compiler-cache pilot
+
+# No pull_request, push, schedule, release or workflow_run trigger.
+# Explicit maintainer opt-in only. The experiment is not a required check.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rockstream-sccache-pilot
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    name: Populate isolated compiler cache
+    if: github.repository == 'trickle-labs/rockstream' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      cache_sha256: ${{ steps.seed.outputs.cache_sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.95"
+      - name: Run cold cache producer and exact tests
+        id: seed
+        run: python3 -B scripts/ci-sccache-pilot.py seed
+      - name: Transfer only bounded same-run compiler cache
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sccache-pilot-seed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rockstream-sccache-pilot/out/seed.json
+            ${{ runner.temp }}/rockstream-sccache-pilot/out/cache.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Retain producer observations on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sccache-pilot-seed-failure
+          path: ${{ runner.temp }}/rockstream-sccache-pilot/out/seed.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  reuse:
+    name: Compare uncached and transferred-cache builds
+    needs: seed
+    if: github.repository == 'trickle-labs/rockstream' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.95"
+      - name: Download same-run compiler cache
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sccache-pilot-seed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rockstream-sccache-input
+      - name: Compare fresh-target builds and exact test results
+        env:
+          EXPECTED_CACHE_SHA256: ${{ needs.seed.outputs.cache_sha256 }}
+        run: python3 -B scripts/ci-sccache-pilot.py reuse --input "$RUNNER_TEMP/rockstream-sccache-input"
+      - name: Retain compiler-cache measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sccache-pilot-comparison
+          path: ${{ runner.temp }}/rockstream-sccache-pilot/out/reuse.json
+          if-no-files-found: warn
+          retention-days: 14

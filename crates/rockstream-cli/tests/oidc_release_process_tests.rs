@@ -3105,17 +3105,7 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .expect("registered error includes diagnostic context");
     assert!(uuid::Uuid::parse_str(correlation_id).is_ok());
     let expected_message = format!(
-        "[RS-2026] query.query_time_execution_failed: Query-time DataFusion planning or execution failed for an ad hoc query (detail=deploy distributed view stale_view: RS-2401: asserted user actor is no longer authorized for this operation and scope; {}) (correlation_id=<uuid> context=detail=deploy distributed view stale_view: RS-2401: asserted user actor is no longer authorized for this operation and scope; {}) next_steps: {}",
-        rockstream_types::error_code::ErrorDescriptor::lookup(
-            rockstream_types::error_code::RS_2401
-        )
-        .unwrap()
-        .default_next_steps,
-        rockstream_types::error_code::ErrorDescriptor::lookup(
-            rockstream_types::error_code::RS_2401
-        )
-        .unwrap()
-        .default_next_steps,
+        "[RS-2026] query.query_time_execution_failed: Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED]) (correlation_id=<uuid> context=detail=[REDACTED]) next_steps: {}",
         descriptor.default_next_steps
     );
     assert_eq!(
@@ -3556,13 +3546,19 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
             expected_revision: 3,
             expected_grantor_revision: 1,
             idempotency_key: grant_operation_id.clone(),
-            preset_grants: vec![SecurityPresetGrant {
-                preset: "data_reader".to_owned(),
-                scope_json: serde_json::to_string(&PolicyScope::Namespace {
-                    namespace: "public".to_owned(),
-                })
-                .unwrap(),
-            }],
+            preset_grants: vec![
+                SecurityPresetGrant {
+                    preset: "operator".to_owned(),
+                    scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+                },
+                SecurityPresetGrant {
+                    preset: "data_reader".to_owned(),
+                    scope_json: serde_json::to_string(&PolicyScope::Namespace {
+                        namespace: "public".to_owned(),
+                    })
+                    .unwrap(),
+                },
+            ],
             scoped_grants: vec![SecurityActionGrant {
                 action: "backup_create".to_owned(),
                 scope_json: serde_json::to_string(&backup_scope).unwrap(),
@@ -3581,6 +3577,22 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     );
     assert_eq!(grant_operation.phase, "security_policy_committed");
     tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let allowed_operator_rows = client
+        .query(
+            "SELECT id, amount FROM orders ORDER BY id, amount NULLS LAST",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, Option<i64>>(1)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        allowed_operator_rows,
+        [(7, Some(70)), (7, Some(70)), (9, None)],
+        "operator plus the scoped data-reader preset must retain business-data access"
+    );
 
     let mut pooled_config = tokio_postgres::Config::new();
     pooled_config
@@ -6754,6 +6766,15 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
             normalized_record
         })
         .collect::<Vec<_>>();
+    let authentication_event_ids = records[4..]
+        .iter()
+        .map(|record| record.event_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        authentication_event_ids.len(),
+        normalized_authentication_failures.len(),
+        "authentication failure event IDs must be unique"
+    );
     assert_eq!(
         normalized_authentication_failures,
         vec![normalized_oversized_record.clone(); 9]
@@ -10067,6 +10088,15 @@ async fn wrong_node_certificate_is_rejected_by_release_control_process() {
     let security_audit = recovered.list_security_audit_records().await.unwrap();
     let rejections = &security_audit[audit_before.len()..];
     assert!(!rejections.is_empty());
+    let rejection_event_ids = rejections
+        .iter()
+        .map(|record| record.event_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        rejection_event_ids.len(),
+        rejections.len(),
+        "wrong-node rejection event IDs must be unique"
+    );
     for rejection in rejections {
         assert!(rejection.event_id.starts_with("node-identity-rejection:"));
         assert!(rejection.timestamp_ms > 0);

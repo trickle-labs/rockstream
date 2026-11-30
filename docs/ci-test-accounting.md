@@ -9,7 +9,20 @@ The CI selection job runs the shared `make pr-preflight` implementation
 scopes) before the expensive jobs become runnable. A failed preflight makes
 the selection job fail; the final `Check` must still reject the failed
 selection and missing qualification. No successful candidate's test inventory
-or qualification policy changes. The other quality checks remain required.
+or qualification policy changes. The other quality checks remain required for
+ready candidates.
+
+Use a draft PR while iterating. The primary CI workflow runs the same preflight
+and records `deferred: true` in the selection artifact; it does not start the
+qualification matrix. The required `Check` deliberately fails with a message
+that qualification is deferred, even if preflight passes. Marking the PR ready
+for review triggers the existing scope-dependent gates on the candidate;
+converting back to draft or pushing a new revision cancels the superseded run.
+A draft result is not merge or release evidence. Missing or malformed admission
+state cannot pass the gate. Push, scheduled, tag, and manual full CI retain their
+existing behavior. Independent PR workflows (including chaos, fuzz and durable
+commit checks) still run according to their own triggers; draft deferral changes
+only the primary CI workflow.
 The accounting runner writes a bounded failure summary with target/case IDs
 and the reproduction command; exact captured reasons remain in the accounting
 artifact rather than being duplicated in a public summary.
@@ -112,6 +125,7 @@ measured baseline costs, coverage analysis, and explicitly estimated savings.
 
 | Lane | Benchmarks and both Verus platforms | Correctness and release evidence |
 | --- | --- | --- |
+| PR, draft | Deferred; preflight only in primary CI | Required Check fails until ready; no qualification evidence |
 | PR, documentation only | Explicit exclusion recorded in `ci-selection.json`; required check jobs succeed with an exclusion message | All ordinary correctness, accounting and image checks remain mandatory |
 | PR, code/proof/dependency/performance/CI or unknown paths | Full benchmark gates and both platform qualification matrices before merge | Existing deterministic correctness/regression tests remain mandatory |
 | Targeted/on-demand | Dispatch `CI` on the candidate branch/ref to request full qualification | Does not substitute for a different revision's required PR checks |
@@ -119,6 +133,183 @@ measured baseline costs, coverage analysis, and explicitly estimated savings.
 | Release tag | Full benchmark and Verus qualification | Separately required rolling-upgrade, soak and release sign-off artifacts remain required |
 
 Only PRs exclusively changing `README.md`, `CHANGELOG.md`, or Markdown files under `docs/` qualify for the documentation exclusion. Empty diffs, renames out of code (both old/new paths are inspected), unknown paths, diff errors, and missing/invalid policy outputs cannot exclude mandatory work. Main pushes, tags, nightly and manual runs always request full qualification. A successful exclusion check is selection evidence, not proof that qualification executed. The active main ruleset does not need a remote mutation: required check names stay stable, and `Check` still rejects skipped mandatory jobs. Bugs discovered by nightly or qualification runs should carry their revision and reproducible seed/input into deterministic PR regression tests where feasible.
+
+
+## Post-merge qualification audit (#458)
+
+Do not assume a green PR makes its subsequent main CI redundant. The PR head,
+the synthetic PR merge revision that actually ran, and the final merged main
+revision are three different identities. The branch ruleset currently allows
+merging without requiring the PR branch to be up to date. A newer main base can
+change the integration tree even when the PR head has not changed.
+
+### November 29, 2026 observational sample
+
+Among the latest 100 push-triggered primary CI runs, 85 were cancelled, 14
+succeeded and one failed. Nine recent merged code PRs were matched to an
+exact-head successful pre-merge CI run and its corresponding main push.
+The candidate-image artifact name provided a tested merge revision for this
+initial metadata investigation; Git commit objects supplied the tree and
+parent hashes. This was a targeted sample, not a random sample of all PRs.
+The full selection artifacts were not downloaded for this historical survey.
+One PR used attempt two; it is shown for context but the reproducible auditor
+below deliberately refuses reruns.
+
+| PR | PR CI run | Main CI run | Tested and merged trees |
+| --- | --- | --- | --- |
+| #527 | [46254184720](https://github.com/trickle-labs/rockstream/actions/runs/46254184720) | [46281802504](https://github.com/trickle-labs/rockstream/actions/runs/46281802504) | Different |
+| #525 | [46246453188](https://github.com/trickle-labs/rockstream/actions/runs/46246453188) | [46281699443](https://github.com/trickle-labs/rockstream/actions/runs/46281699443) | Different |
+| #526 | [46250413065](https://github.com/trickle-labs/rockstream/actions/runs/46250413065) | [46281598363](https://github.com/trickle-labs/rockstream/actions/runs/46281598363) | Different |
+| #529 | [46261996992](https://github.com/trickle-labs/rockstream/actions/runs/46261996992) | [46281476696](https://github.com/trickle-labs/rockstream/actions/runs/46281476696) | Different |
+| #524 | [46245548563](https://github.com/trickle-labs/rockstream/actions/runs/46245548563) | [46281369894](https://github.com/trickle-labs/rockstream/actions/runs/46281369894) | Equal tree; different commits |
+| #520 | [46236245551](https://github.com/trickle-labs/rockstream/actions/runs/46236245551) (attempt 2) | [46243061674](https://github.com/trickle-labs/rockstream/actions/runs/46243061674) | Different |
+| #518 | [46225464106](https://github.com/trickle-labs/rockstream/actions/runs/46225464106) | [46234523684](https://github.com/trickle-labs/rockstream/actions/runs/46234523684) | Different; main failed |
+| #519 | [46223918824](https://github.com/trickle-labs/rockstream/actions/runs/46223918824) | [46231869041](https://github.com/trickle-labs/rockstream/actions/runs/46231869041) | Different |
+| #517 | [46221234830](https://github.com/trickle-labs/rockstream/actions/runs/46221234830) | [46231452011](https://github.com/trickle-labs/rockstream/actions/runs/46231452011) | Different |
+
+Eight of nine trees differed (seven of eight first attempts); in all eight the
+tested PR base differed from the final main commit's first parent. Only #524
+had an equal tree, and its main run was cancelled. #518's main
+[storage/SQL job](https://github.com/trickle-labs/rockstream/actions/runs/46234523684/job/141257731600)
+failed `test_arrangement_cache_reused_across_fresh_worker_contexts` after green
+PR CI. The cause of that test failure was not established; this is not proof
+that the intervening merge caused a product regression. It is a counterexample
+to assuming that an old green PR guarantees green main.
+The observations do not support disabling the main integration gate or
+claiming that 85 cancelled runs were 85 redundant full executions.
+
+### Reproducible, read-only measurement
+
+On a maintainer checkout with authenticated read access through GitHub CLI,
+collect an explicitly identified merged PR, exact-head PR CI run and matching
+main push CI run into a **new** local directory. For example:
+
+```sh
+python3 -B scripts/ci-post-merge-audit.py --pr 524 --pr-run 46245548563 --main-run 46281369894 --bundle target/post-merge-524
+python3 -B scripts/ci-post-merge-audit.py --bundle target/post-merge-524
+python3 -B scripts/ci-post-merge-audit.test.py
+```
+
+The second command replays the collected evidence without network access.
+The tool reads the PR metadata, both runs, complete attempt-specific job
+pages, the PR run's actual `ci-selection` artifact and both Git commit objects.
+It checks same-repository identity, exact final PR head and merged main SHA,
+successful full-scope PR qualification before the merge, the tested synthetic
+merge parents, known required status contexts and all returned job outcomes.
+It refuses reruns, missing pages, stale/mismatched identities, prose/draft-only
+qualification, and partial collections (including a run changing during
+collection). No raw test logs or build artifacts are downloaded or executed;
+keep collected JSON in ignored `target/`. Existing older or expired evidence
+can be inconclusive.
+
+The output distinguishes `same_commit`, `same_tree_different_commit`,
+`different_tree`, and `inconclusive`. Even a same-commit result **never
+authorizes qualification reuse**: the Git tree does not bind the event,
+checkout history, revision-derived labels, runtime environment, runner,
+external dependencies, or release evidence. All existing CI stays enabled.
+
+Main-run occupancy counts observed completed jobs with valid assigned-runner
+start/completion times and, separately, a lower bound for cancelled jobs from
+their real terminal step spans. Never count the synthetic start timestamps of
+never-started cancelled jobs as runner usage. Missing timing is identified by
+job ID and an empty job list is unknown, not a proven zero. These figures are
+not billable minutes, predicted elapsed-time savings, or evidence that skipped
+work is safe.
+
+### Next admission experiment
+
+Prefer integration-aware merge admission to blanket post-merge exclusions.
+Evaluate availability of a merge queue or an equivalent serialized, exact
+integration-candidate protocol with the maintainers. Before enabling it,
+teach every required workflow and source-bound policy checker to handle the
+merge-group event, including base identity, all included PRs, full inventory,
+independent evidence workflows, cancellation and failed/changed candidate
+rejection. Validate candidate changes against the intended integration state
+and preserve existing branch protection throughout a bounded pilot.
+
+Only then consider removing duplicate main work on verified equivalent
+inputs, one explicitly reviewed revision-independent check at a time.
+Retain main integration on mismatch, missing or stale evidence, policy or
+environment changes, and preserve scheduled/manual/tag and release
+qualification. Never relabel a prior PR's revision-bound evidence as having
+executed on main. Measure tree match rate, actual occupied runner time,
+first actionable failure and time to integration admission on representative
+merges before claiming savings.
+
+
+## Isolated shared compiler-cache pilot (#458)
+
+The ordinary test matrix currently uses separate Rust target caches per shard.
+A compiler-result cache can potentially reuse compatible Rust compiler work
+across runners even when Cargo must regenerate its own target directory.
+It cannot eliminate linking, non-cacheable compiler invocations, native build
+scripts, test execution, or clean proof/release qualification.
+
+`Rust compiler-cache pilot` is a **manual experiment**, not a new required
+workflow. It is restricted to first-attempt `workflow_dispatch` on Rockstream
+`main`, with a read-only repository token and no persisted checkout
+credentials. No PR, push, schedule or release trigger is added. It does not
+restore or save any production Actions cache, upload Cargo home or a complete
+Cargo target tree, access remote compiler-cache credentials, or allow a
+production job to consume experimental results. The local compiler cache is
+transferred only within the same trusted run, with one-day retention and a
+2 GiB entry-content bound (plus bounded archive overhead). The consumer uses
+the local sccache backend in read-only mode. The sccache 0.18.0 Linux x86-64
+release archive is pinned by its published SHA-256 digest
+([upstream release](https://github.com/mozilla/sccache/releases/tag/v0.18.0));
+the new workflow also pins its action revisions.
+
+The producer builds two existing targets
+(`rockstream-types/test:canonical_type_tests` and
+`rockstream-plan/test:virtual_bucket_routing_tests`) in a fresh Cargo target
+directory using sccache. It executes every discovered test case, stops the
+cache server, and packages only its compiler-result entries. A separate
+Ubuntu 24.04 runner downloads the same-run archive and checks its digest,
+exact checkout, run/attempt, compiler, Cargo, lockfile, runner image and
+absolute-path compatibility. It builds the same targets without a compiler
+wrapper and then from another fresh target directory with the transferred
+cache. Both use the same locked/offline commands, test profile, warnings
+policy and serial test invocation. Dependency fetch is timed separately.
+All three executions must report identical case identities and successful
+terminal outcomes; skipped, ignored, duplicate, missing and failed cases
+are rejected. A cache hit or a successful compilation is not a test pass.
+The current experiment does not independently prove full workspace coverage.
+
+After this change lands on main, explicitly dispatch only when capacity is
+available:
+
+```sh
+gh workflow run ci-sccache-pilot.yml --ref main
+```
+
+The two jobs have 45- and 65-minute bounds, respectively, with at most one
+pilot active at once. The producer and consumer artifacts record build,
+execution, fetch, pack and restore timing, compiler cache statistics and
+archive size. Obtain upload/download duration and full runner occupancy from
+the Actions jobs/steps. The consumer report distinguishes observed cache
+hits from no hits, and a failed or missing report is inconclusive.
+
+**Do not claim savings from this initial comparison alone.** The uncached
+baseline uses a fresh target directory, not the existing warmed
+`Swatinem/rust-cache` configuration. The fixed workload is deliberately
+narrow; page-cache/order effects, runner hardware, features, paths and
+non-cacheable work may change results. Before production adoption, repeat
+on representative compatible full shards with the incumbent cache as the
+control. Compare total occupied runner time (including seed, installation,
+transfer, storage, cache reads/writes and cleanup), wall-clock latency,
+cold/warm hit rate, disk use and exact accounting evidence. Retain an
+uncached negative control; evaluate separate cache keys for toolchain,
+platform, feature/profile and trust domain.
+
+Only after a measurable net benefit and maintainer review should an ordinary
+CI job opt into a shared backend. A persistent backend must enforce a
+trusted writer/untrusted reader boundary at the service level, not merely
+a workflow-controlled flag. Never place secrets or privileged build outputs
+in a publicly readable cache or restore untrusted PR-written entries in a
+trusted job. Clean Verus phases, release qualification, benchmark admission,
+and every existing mandatory case stay unchanged by this pilot. No runner
+provisioning, purchase, credential creation or pilot dispatch is part of
+this change.
 
 ## Cost evidence
 
@@ -180,8 +371,8 @@ The libtest accounting report proves that tests were selected and reported resul
 
 ## Advisory impact analysis (#458)
 
-Full-scope PR CI now records a `ci-impact-shadow` artifact from the existing
-quality job. This is **shadow-only**: no workflow or required check reads this
+Full-scope CI for ready PRs now records a `ci-impact-shadow` artifact from the
+existing quality job. This is **shadow-only**: no workflow or required check reads this
 report to decide whether to run, pass, or merge. Existing full/prose selection,
 test ownership, feature and service requirements, formal proofs, clean
 cross-platform qualification, benchmarks, Docker, HA and release requirements
@@ -244,7 +435,7 @@ separate analysis and negative controls before any omission is enabled.
 Measure candidate job execution minutes separately from workflow wall time;
 shadow reports alone do not establish latency savings. Review any future policy
 change with the maintainers and keep the existing fail-closed gate until then.
- 
+
 ### Compare shadow predictions to completed CI evidence
 
 The shadow report schema v2 records the PR head, actual tested candidate revision,

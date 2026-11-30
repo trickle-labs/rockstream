@@ -638,8 +638,8 @@ async fn infer_parameter_types(catalog: &CatalogStubs, sql: &str) -> PgWireResul
                 });
             }
         }
-        Err(e) => {
-            eprintln!("DataFusion parse/infer failed for SQL ({}): {:?}", sql, e);
+        Err(_) => {
+            tracing::debug!("DataFusion parameter type inference failed; using fallback types");
         }
     }
 
@@ -8467,14 +8467,19 @@ impl GatewayHandler {
                 frontend
                     .explain_incremental_estimate_capacity_text(&normalized_sql, &context)
                     .await
-                    .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                    .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                        detail: String::new(),
+                    })?
             } else {
                 let analyzed_view = if level == ExplainLevel::Analyze {
                     if let Some(view) = requested_view.as_ref() {
-                        let plan = frontend
-                            .sql_to_plan_node(&normalized_sql)
-                            .await
-                            .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+                        let plan =
+                            frontend
+                                .sql_to_plan_node(&normalized_sql)
+                                .await
+                                .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                                    detail: String::new(),
+                                })?;
                         let sink_plan = rockstream_plan::PlanNode::ViewSink {
                             view_name: view.name.clone(),
                             pk: full_row_pk(view.columns.len()),
@@ -8609,7 +8614,9 @@ impl GatewayHandler {
                     frontend
                         .explain_incremental_for_sql(&normalized_sql, level, &[])
                         .await
-                        .map_err(|e| PgWireError::ApiError(Box::new(e)))?
+                        .map_err(|_| GatewayError::QueryTimeExecutionFailed {
+                            detail: String::new(),
+                        })?
                 }
             };
 
@@ -10808,13 +10815,13 @@ impl GatewayHandler {
                     };
                     let staging_compiled = match compile_result {
                         Ok(compiled) => Arc::new(compiled),
-                        Err(e) => {
+                        Err(_) => {
                             return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
                                 "ERROR".to_owned(),
                                 "42601".to_owned(),
                                 format!(
                                     "[RS-1019] view.compile_failed: {tag} '{view_name}' could not be \
-                                     compiled into an executable operator pipeline: {e}. Next steps: \
+                                     compiled into an executable operator pipeline. Next steps: \
                                      simplify the query to a supported shape (see \
                                      docs/language-features.md), or reference only base tables."
                                 ),
@@ -10991,12 +10998,11 @@ impl GatewayHandler {
                 let plan = rockstream_plan::PlanNode::ViewSink {
                     view_name: view_name.clone(),
                     pk: full_row_pk(initial_columns.len()),
-                    child: Box::new(
-                        frontend
-                            .sql_to_plan_node(&inlined_sql)
-                            .await
-                            .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
-                    ),
+                    child: Box::new(frontend.sql_to_plan_node(&inlined_sql).await.map_err(
+                        |_| GatewayError::QueryTimeExecutionFailed {
+                            detail: String::new(),
+                        },
+                    )?),
                 };
                 let Some((routing_columns, merge_key_columns)) = deployment_routing(&plan) else {
                     return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
@@ -11154,13 +11160,13 @@ impl GatewayHandler {
                         }
                         Some(op_id)
                     }
-                    Err(e) => {
+                    Err(_) => {
                         return Ok(vec![Response::Error(Box::new(ErrorInfo::new(
                             "ERROR".to_owned(),
                             "42601".to_owned(),
                             format!(
                                 "[RS-1019] view.compile_failed: {tag} '{view_name}' could not be \
-                                 compiled into an executable operator pipeline: {e}. Next steps: \
+                                 compiled into an executable operator pipeline. Next steps: \
                                  simplify the query to a supported shape (see \
                                  docs/language-features.md), or reference only base tables."
                             ),
@@ -11977,10 +11983,9 @@ impl GatewayHandler {
                 "filesystem" | "glue" | "rest" | "hive" | "ducklake"
             )
         {
-            return Ok(vec![create_sink_error_response(format!(
-                "[RS-4007] CREATE SINK catalog '{}' is invalid; expected filesystem|glue|rest|hive|ducklake. Next steps: {CREATE_SINK_NEXT_STEPS}",
-                parsed.catalog
-            ))]);
+            return Ok(vec![create_sink_error_response(
+                format!("[RS-4007] CREATE SINK catalog is invalid; expected filesystem|glue|rest|hive|ducklake. Next steps: {CREATE_SINK_NEXT_STEPS}")
+            )]);
         }
 
         let secret_reference = match parsed.secret.as_deref() {
@@ -12080,11 +12085,10 @@ impl GatewayHandler {
                         );
                         let credentials = match self.kafka_sink_credentials(&entry).await {
                             Ok(credentials) => credentials,
-                            Err(error) => {
-                                return Ok(vec![create_sink_error_response(format!(
-                                    "[RS-4008] sink.kafka_connect_failed: failed to resolve credentials for Kafka sink '{}': {error}. Next steps: verify the secret type, scope, and SASL transport.",
-                                    parsed.name,
-                                ))]);
+                            Err(_) => {
+                                return Ok(vec![create_sink_error_response(
+                                    "[RS-4008] sink.kafka_connect_failed: unable to resolve Kafka sink credentials. Next steps: verify the secret type, scope, and SASL transport.".to_owned(),
+                                )]);
                             }
                         };
                         let kafka_sink_result = match credentials {
@@ -12108,11 +12112,10 @@ impl GatewayHandler {
                         };
                         let kafka_sink = match kafka_sink_result {
                             Ok(sink) => sink,
-                            Err(error) => {
-                                return Ok(vec![create_sink_error_response(format!(
-                                    "[RS-4008] sink.kafka_connect_failed: failed to connect Kafka sink '{}' to '{}': {error}. Next steps: verify Kafka broker reachability, topic configuration, and secret credentials.",
-                                    parsed.name, entry.path,
-                                ))]);
+                            Err(_) => {
+                                return Ok(vec![create_sink_error_response(
+                                    "[RS-4008] sink.kafka_connect_failed: Kafka sink connection failed. Next steps: verify broker reachability, topic configuration, and secret credentials.".to_owned(),
+                                )]);
                             }
                         };
                         let mut view_sink = rockstream_ops::kafka_sink::KafkaViewSink::new(
@@ -12124,11 +12127,10 @@ impl GatewayHandler {
                         if let Some(max_bytes) = entry.parquet_row_group_bytes {
                             view_sink = view_sink.with_max_envelope_bytes(max_bytes as usize);
                         }
-                        if let Err(err) = view_sink.drain_all().await {
-                            return Ok(vec![create_sink_error_response(format!(
-                                "[RS-4008] sink.kafka_delivery_failed: initial snapshot delivery for Kafka sink '{}' failed: {err}. Next steps: verify Kafka topic '{}' exists and broker is healthy.",
-                                parsed.name, entry.catalog
-                            ))]);
+                        if view_sink.drain_all().await.is_err() {
+                            return Ok(vec![create_sink_error_response(
+                                "[RS-4008] sink.kafka_delivery_failed: initial snapshot delivery failed. Next steps: verify the Kafka topic and broker health.".to_owned(),
+                            )]);
                         }
                         self.kafka_sinks.insert(
                             parsed.name.clone(),
@@ -15404,23 +15406,27 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(e) => {
+            Err(error) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
-                        Err(_) => {
+                        Err(error) => {
                             return Ok(vec![promote_response(Response::Error(Box::new(
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    e.to_string(),
+                                    sanitized_dml_parse_error(&error).to_owned(),
                                 ),
                             )))]);
                         }
                     }
                 } else {
                     return Ok(vec![promote_response(Response::Error(Box::new(
-                        ErrorInfo::new("ERROR".to_owned(), "42601".to_owned(), e.to_string()),
+                        ErrorInfo::new(
+                            "ERROR".to_owned(),
+                            "42601".to_owned(),
+                            sanitized_dml_parse_error(&error).to_owned(),
+                        ),
                     )))]);
                 }
             }
@@ -15744,23 +15750,27 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(e) => {
+            Err(error) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
-                        Err(_) => {
+                        Err(error) => {
                             return Ok(vec![promote_response(Response::Error(Box::new(
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    e.to_string(),
+                                    sanitized_dml_parse_error(&error).to_owned(),
                                 ),
                             )))]);
                         }
                     }
                 } else {
                     return Ok(vec![promote_response(Response::Error(Box::new(
-                        ErrorInfo::new("ERROR".to_owned(), "42601".to_owned(), e.to_string()),
+                        ErrorInfo::new(
+                            "ERROR".to_owned(),
+                            "42601".to_owned(),
+                            sanitized_dml_parse_error(&error).to_owned(),
+                        ),
                     )))]);
                 }
             }
@@ -21948,8 +21958,17 @@ mod pgoutput_truncate_unit_tests {
         .expect("bounded preimage scan timed out")
         .unwrap_err()
         .to_string();
-        assert!(error.contains("RS-4014"), "{error}");
+        assert_eq!(error, "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
         assert!(db.get(b"view_output/a/id=0").await.unwrap().is_some());
+    }
+}
+
+fn sanitized_dml_parse_error(error: &rockstream_sql::SqlError) -> &'static str {
+    match error {
+        rockstream_sql::SqlError::MalformedReturningClause => {
+            "[RS-2022] write.malformed_returning_clause: RETURNING clause is malformed. next_steps: Use RETURNING * or RETURNING <col>[, <col>...] with no trailing content."
+        }
+        _ => "[RS-1012] Invalid DML syntax",
     }
 }
 
@@ -23290,14 +23309,14 @@ fn parse_create_sink_options(
         }
         let eq_idx = find_top_level_equals(&part).ok_or_else(|| {
             format!(
-                "[RS-4007] CREATE SINK option '{part}' must use key=value syntax. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] CREATE SINK option must use key=value syntax. Next steps: {CREATE_SINK_NEXT_STEPS}"
             )
         })?;
         let key = part[..eq_idx].trim().to_lowercase();
         let raw_value = part[eq_idx + 1..].trim();
         if key.is_empty() || raw_value.is_empty() {
             return Err(format!(
-                "[RS-4007] CREATE SINK option '{part}' is malformed. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] CREATE SINK option is malformed. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         let value = parse_create_sink_option_value(raw_value)?;
@@ -23311,7 +23330,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
     if trimmed.to_uppercase().starts_with("ARRAY[") {
         if !trimmed.ends_with(']') {
             return Err(format!(
-                "[RS-4007] malformed ARRAY value '{trimmed}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] malformed ARRAY value. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         let inner = &trimmed[6..trimmed.len() - 1];
@@ -23328,7 +23347,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
                     continue;
                 }
                 return Err(format!(
-                    "[RS-4007] malformed ARRAY item '{item}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                    "[RS-4007] malformed ARRAY item. Next steps: {CREATE_SINK_NEXT_STEPS}"
                 ));
             }
             values.push(item.trim_matches('"').to_string());
@@ -23340,7 +23359,7 @@ fn parse_create_sink_option_value(raw: &str) -> Result<CreateSinkOptionValue, St
         let (value, consumed) = parse_sql_single_quoted_string(trimmed)?;
         if !trimmed[consumed..].trim().is_empty() {
             return Err(format!(
-                "[RS-4007] malformed string literal '{trimmed}'. Next steps: {CREATE_SINK_NEXT_STEPS}"
+                "[RS-4007] malformed string literal. Next steps: {CREATE_SINK_NEXT_STEPS}"
             ));
         }
         return Ok(CreateSinkOptionValue::String(value));
@@ -23829,17 +23848,11 @@ fn parse_create_source_ddl(q: &str) -> Result<ParsedCreateSource, String> {
         "postgres_cdc" => matches!(format_str.as_str(), "pgoutput" | "wal2json"),
         "http_webhook" => matches!(format_str.as_str(), "json" | "csv"),
         _ => {
-            return Err(format!(
-                "[RS-4008] CREATE SOURCE type '{}' is invalid; expected kafka|s3|postgres_cdc|http_webhook. Next steps: {CREATE_SOURCE_NEXT_STEPS}",
-                source_type
-            ));
+            return Err(format!("[RS-4008] CREATE SOURCE type is invalid; expected kafka|s3|postgres_cdc|http_webhook. Next steps: {CREATE_SOURCE_NEXT_STEPS}"));
         }
     };
     if !allowed_format {
-        return Err(format!(
-            "[RS-4008] CREATE SOURCE format '{}' is invalid for type '{}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}",
-            format_str, source_type
-        ));
+        return Err(format!("[RS-4008] CREATE SOURCE format is invalid for the selected type. Next steps: {CREATE_SOURCE_NEXT_STEPS}"));
     }
     validate_typed_source_options(&source_type, &options)?;
 
@@ -23889,14 +23902,14 @@ fn validate_typed_source_options(
         if let Some(policy) = options.get("snapshot_policy") {
             if !matches!(policy.as_str(), "initial" | "never" | "always") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'snapshot_policy' must be initial|never|always; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'snapshot_policy' must be initial|never|always. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
         if let Some(policy) = options.get("schema_policy") {
             if !matches!(policy.as_str(), "strict" | "evolve" | "error") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
@@ -23919,14 +23932,14 @@ fn validate_typed_source_options(
         if let Some(policy) = options.get("offset_policy") {
             if !matches!(policy.as_str(), "earliest" | "latest") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'offset_policy' must be earliest|latest; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'offset_policy' must be earliest|latest. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }
         if let Some(policy) = options.get("schema_policy") {
             if !matches!(policy.as_str(), "strict" | "evolve" | "error") {
                 return Err(format!(
-                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error; found '{policy}'. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
+                    "[RS-4008] CREATE SOURCE option 'schema_policy' must be strict|evolve|error. Next steps: {CREATE_SOURCE_NEXT_STEPS}"
                 ));
             }
         }

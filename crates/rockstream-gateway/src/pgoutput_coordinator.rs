@@ -1076,10 +1076,7 @@ mod tests {
         same_slot.publication = "other-publication".to_string();
         assert_eq!(
             same_slot.register(&db).await.unwrap_err().to_string(),
-            format!(
-                "[RS-2026] query.query_time_execution_failed: query-time execution failed: RS-4013: physical pgoutput slot is already owned by source {}. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.",
-                first.connector_id()
-            )
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
         );
 
         let collision = identity("collision.example");
@@ -1091,7 +1088,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             collision.register(&db).await.unwrap_err().to_string(),
-            "[RS-2026] query.query_time_execution_failed: query-time execution failed: RS-4013: source identity hash collision has a different stored preimage. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
         );
     }
 
@@ -1179,9 +1176,9 @@ mod tests {
             }
         ));
         let error = coordinator.push_truncate(57, &[7, 7]).unwrap_err();
-        assert!(
-            error.to_string().contains("duplicate TRUNCATE relation ID"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
         );
     }
 

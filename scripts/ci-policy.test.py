@@ -20,11 +20,12 @@ spec.loader.exec_module(selection)
 
 class PolicyTests(unittest.TestCase):
     def test_revision_bound_selection_artifact_and_output(self):
-        for event_name in ("pull_request", "workflow_dispatch"):
-            with self.subTest(event_name=event_name), tempfile.TemporaryDirectory() as tmp:
+        for event_name, draft in (("pull_request", False), ("pull_request", True),
+                                  ("workflow_dispatch", True), ("push", False), ("schedule", False)):
+            with self.subTest(event_name=event_name, draft=draft), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 event = root / "event.json"
-                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}}}))
+                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": draft}}))
                 changed = "docs/implementation-plans/plan.md\0sign-offs/progress.md\0"
                 with patch.dict(os.environ, {"GITHUB_EVENT_NAME": event_name, "GITHUB_EVENT_PATH": str(event),
                                              "GITHUB_SHA": "candidate", "GITHUB_OUTPUT": str(root / "output")}), \
@@ -33,14 +34,17 @@ class PolicyTests(unittest.TestCase):
                      contextlib.chdir(root), contextlib.redirect_stdout(io.StringIO()):
                     selection.main()
                 prose = event_name == "pull_request"
+                deferred = prose and draft
                 lane = "prose" if prose else "full"
                 self.assertEqual(json.loads((root / "target/ci-selection.json").read_text()), {
                     "revision": "candidate", "expensive": not prose, "scope": lane,
+                    "deferred": deferred,
                     "reason": "prose-only PR" if prose else "full qualification required",
                     "paths": ["docs/implementation-plans/plan.md", "sign-offs/progress.md"] if prose else [],
                 })
                 self.assertEqual((root / "output").read_text(),
-                                 f"expensive={str(not prose).lower()}\nscope={lane}\n")
+                                 f"expensive={str(not prose).lower()}\nscope={lane}\n"
+                                 f"deferred={str(deferred).lower()}\n")
                 if prose:
                     self.assertEqual(run.call_args.args,
                                      (["git", "diff", "--name-only", "--no-renames", "-z", "base", "candidate"],))
@@ -70,8 +74,48 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("if: needs.ci-policy.outputs.expensive == 'false'", steps[-1])
         for job in ("check-tests", "gateway", "postgres-differential", "formal-verify", "docker-build", "benchmark-suites", "verus-consumer", "verus-qualify"):
             self.assertIn("needs: ci-policy", blocks[job])
-            self.assertIn("if: needs.ci-policy.outputs.scope == 'full'", blocks[job])
+            self.assertIn("if: needs.ci-policy.outputs.deferred == 'false' && "
+                          "needs.ci-policy.outputs.scope == 'full'", blocks[job])
         self.assertIn("needs: docker-build", blocks["control-plane-ha"])
+
+    def test_draft_admission_wiring(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertIn("types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]",
+                      blocks["pull_request"])
+        self.assertIn("deferred: ${{ steps.select.outputs.deferred }}", blocks["ci-policy"])
+        self.assertIn("    if: always()\n", blocks["check"])
+        self.assertIn("run: python3 scripts/ci-scope.py check", blocks["check"])
+        full = "needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'"
+        all_ready = "needs.ci-policy.outputs.deferred == 'false'"
+        aggregate = "always() && needs.ci-policy.outputs.deferred != 'true'"
+        expected = {
+            **dict.fromkeys(("current-stable-compile", "verus-qualify", "verus-consumer",
+                            "security-release-process", "check-tests", "gateway", "postgres-differential",
+                            "formal-verify", "benchmark-suites", "docker-build"), full),
+            **dict.fromkeys(("check-quality", "nexmark-regression-gate"), all_ready),
+            **dict.fromkeys(("verus-verify", "benchmark"), aggregate),
+        }
+        for job, condition in expected.items():
+            with self.subTest(job=job):
+                self.assertIn(f"    if: {condition}\n", blocks[job])
+        self.assertIn("needs: docker-build", blocks["control-plane-ha"])
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
+
+    def test_invalid_draft_state_fails_before_diff(self):
+        for state in (None, "false", 0):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                event = root / "event.json"
+                event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": state}}))
+                with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request",
+                                             "GITHUB_EVENT_PATH": str(event), "GITHUB_SHA": "candidate",
+                                             "GITHUB_OUTPUT": str(root / "output")}), \
+                     patch.object(selection.subprocess, "run") as run, contextlib.chdir(root):
+                    with self.assertRaisesRegex(ValueError, "missing or invalid pull request draft state"):
+                        selection.main()
+                run.assert_not_called()
+                self.assertFalse((root / "output").exists())
 
     def test_preflight_is_part_of_required_selection_before_expensive_fanout(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -180,7 +224,7 @@ class PolicyTests(unittest.TestCase):
     def test_diff_failure_cannot_become_a_docs_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp:
             event = Path(tmp) / "event.json"
-            event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}}}))
+            event.write_text(json.dumps({"pull_request": {"base": {"sha": "base"}, "draft": False}}))
             with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event),
                                          "GITHUB_SHA": "candidate"}), \
                  patch.object(selection.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "git")):

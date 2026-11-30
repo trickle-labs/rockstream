@@ -187,11 +187,15 @@ async fn negative_test_invalid_sql_returns_actionable_error() {
         .as_db_error()
         .map(|d| d.message().to_string())
         .unwrap_or_else(|| err.to_string());
-    assert!(
-        msg.contains("RS-1012")
-            || msg.contains("RS-3031")
-            || msg.contains("SQL parse error")
-            || msg.contains("syntax"),
-        "error message must contain actionable error code/message: {msg}"
+    let (message, correlation_and_context) = msg
+        .split_once(" (correlation_id=")
+        .expect("query error must include a correlation ID");
+    let (correlation_id, context) = correlation_and_context
+        .split_once(" context=")
+        .expect("query error must include diagnostic context");
+    assert!(uuid::Uuid::parse_str(correlation_id).is_ok());
+    assert_eq!(
+        format!("{message} (correlation_id=<correlation_id> context={context}"),
+        "[RS-2026] query.query_time_execution_failed: Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED]) (correlation_id=<correlation_id> context=detail=[REDACTED]) next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
     );
 }
