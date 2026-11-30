@@ -9538,7 +9538,7 @@ async fn mtls_certificate_rejections_run_in_release_process_and_audit_after_rest
     let principal = mtls_principal(&client_cert);
     let store =
         rockstream_storage::build_runtime_object_store(&shard_dir, "gateway-shard").unwrap();
-    DurableCatalogStore::new(store, "gateway")
+    DurableCatalogStore::new(store.clone(), "gateway")
         .preprovision_first_administrator(principal.clone(), 1)
         .await
         .unwrap();
@@ -9746,7 +9746,27 @@ async fn mtls_certificate_rejections_run_in_release_process_and_audit_after_rest
         future_client_error.to_string(),
         "error communicating with the server"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let audit_catalog = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    let audit_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        audit_catalog.refresh().await.unwrap();
+        let records = audit_catalog.list_security_audit_records().await.unwrap();
+        if records
+            .iter()
+            .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
+            .count()
+            >= 3
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < audit_deadline,
+            "timed out waiting for all rejected mTLS handshakes to be audited: {records:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
