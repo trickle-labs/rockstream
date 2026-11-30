@@ -956,11 +956,11 @@ async fn failed_dispatch_blocks_distributed_reads_after_gateway_restart() {
         .unwrap_err();
     let error = error.as_db_error().unwrap();
     assert_eq!(error.code().code(), "XX000");
-    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: distributed view refresh dispatch_view: RS-0001: a routed shard owner has no active worker connection; Retry after the workload and workers are ready.; preserve source input and shard storage and contact the operator before retrying. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
+    assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
     let assert_pending = |error: tokio_postgres::Error| {
         let error = error.as_db_error().unwrap();
         assert_eq!(error.code().code(), "XX000");
-        assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: distributed source requires recovery; preserve source input and shard storage and contact the operator before retrying. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
+        assert_eq!(error.message(), "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
     };
     assert_pending(
         client
