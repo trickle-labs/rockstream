@@ -9,7 +9,20 @@ The CI selection job runs the shared `make pr-preflight` implementation
 scopes) before the expensive jobs become runnable. A failed preflight makes
 the selection job fail; the final `Check` must still reject the failed
 selection and missing qualification. No successful candidate's test inventory
-or qualification policy changes. The other quality checks remain required.
+or qualification policy changes. The other quality checks remain required for
+ready candidates.
+
+Use a draft PR while iterating. The primary CI workflow runs the same preflight
+and records `deferred: true` in the selection artifact; it does not start the
+qualification matrix. The required `Check` deliberately fails with a message
+that qualification is deferred, even if preflight passes. Marking the PR ready
+for review triggers the existing scope-dependent gates on the candidate;
+converting back to draft or pushing a new revision cancels the superseded run.
+A draft result is not merge or release evidence. Missing or malformed admission
+state cannot pass the gate. Push, scheduled, tag, and manual full CI retain their
+existing behavior. Independent PR workflows (including chaos, fuzz and durable
+commit checks) still run according to their own triggers; draft deferral changes
+only the primary CI workflow.
 The accounting runner writes a bounded failure summary with target/case IDs
 and the reproduction command; exact captured reasons remain in the accounting
 artifact rather than being duplicated in a public summary.
@@ -112,6 +125,7 @@ measured baseline costs, coverage analysis, and explicitly estimated savings.
 
 | Lane | Benchmarks and both Verus platforms | Correctness and release evidence |
 | --- | --- | --- |
+| PR, draft | Deferred; preflight only in primary CI | Required Check fails until ready; no qualification evidence |
 | PR, documentation only | Explicit exclusion recorded in `ci-selection.json`; required check jobs succeed with an exclusion message | All ordinary correctness, accounting and image checks remain mandatory |
 | PR, code/proof/dependency/performance/CI or unknown paths | Full benchmark gates and both platform qualification matrices before merge | Existing deterministic correctness/regression tests remain mandatory |
 | Targeted/on-demand | Dispatch `CI` on the candidate branch/ref to request full qualification | Does not substitute for a different revision's required PR checks |

@@ -9,6 +9,7 @@ on:
       - "**/openwiki/**"
       - "**/.openwikiignore"
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
     branches: [main, codex/pr303-management-auth-mainline]
     paths-ignore:
       - "**/AGENTS.md"
@@ -16,7 +17,7 @@ on:
       - "**/.openwikiignore"
   workflow_dispatch:
   schedule:
-    # PRs and main pushes retain the full gate; this clean-state pass is weekly.
+    # Ready PRs and main pushes retain the existing gates; this clean-state pass is weekly.
     - cron: "47 20 * * 1"
 
 concurrency:
@@ -35,6 +36,7 @@ jobs:
     outputs:
       expensive: ${{ steps.select.outputs.expensive }}
       scope: ${{ steps.select.outputs.scope }}
+      deferred: ${{ steps.select.outputs.deferred }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,6 +87,7 @@ jobs:
 
   check-quality:
     needs: ci-policy
+    if: needs.ci-policy.outputs.deferred == 'false'
     name: Check quality
     runs-on: ubuntu-latest
     permissions:
@@ -189,7 +192,7 @@ jobs:
   current-stable-compile:
     name: Current stable compile (Rust 1.99.1)
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     runs-on: ubuntu-latest
     env:
       CARGO_BUILD_JOBS: '2'
@@ -216,7 +219,7 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -279,7 +282,7 @@ jobs:
     name: Verus verify and qualify (VS6) (${{ matrix.check_os }}, ${{ matrix.target }})
     timeout-minutes: 90
     needs: [ci-policy, verus-qualify]
-    if: always()
+    if: always() && needs.ci-policy.outputs.deferred != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -345,7 +348,7 @@ jobs:
     name: Ordinary CLI consumer (${{ matrix.os }})
     timeout-minutes: 90
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     strategy:
       fail-fast: false
       matrix:
@@ -365,7 +368,7 @@ jobs:
 
   security-release-process:
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     name: Security release-process (release CLI)
     runs-on: ubuntu-latest
     env:
@@ -407,7 +410,7 @@ jobs:
 
   check-tests:
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     name: Check tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
     env:
@@ -509,7 +512,7 @@ jobs:
   gateway:
     name: Check tests (gateway)
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -545,7 +548,7 @@ jobs:
 
   postgres-differential:
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     name: PostgreSQL 18.0 differential integration
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -590,14 +593,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Validate required checks and explicitly scoped prose-only exclusions
+      - name: Validate ready admission, required checks and explicitly scoped prose-only exclusions
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-scope.py check
 
   formal-verify:
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     name: Formal verify (M1–M4, M6–M7)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -695,6 +698,7 @@ jobs:
   nexmark-regression-gate:
     name: Nexmark regression gate
     needs: ci-policy
+    if: needs.ci-policy.outputs.deferred == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -737,7 +741,7 @@ jobs:
   benchmark-suites:
     name: Benchmark (${{ matrix.suite }})
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -766,7 +770,7 @@ jobs:
   benchmark:
     name: Performance-regression gate (ops/storage/runtime/control)
     needs: [ci-policy, benchmark-suites]
-    if: always()
+    if: always() && needs.ci-policy.outputs.deferred != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -796,7 +800,7 @@ jobs:
 
   docker-build:
     needs: ci-policy
-    if: needs.ci-policy.outputs.scope == 'full'
+    if: needs.ci-policy.outputs.deferred == 'false' && needs.ci-policy.outputs.scope == 'full'
     name: Docker image (release binary)
     runs-on: ubuntu-latest
     outputs:

@@ -27,8 +27,8 @@ dependencies pre-installed.
 
 1. Create a feature branch from `main`.
 2. Make your changes with tests.
-3. Ensure CI passes (fmt, clippy, test, deny).
-4. Submit a pull request with a clear description.
+3. Run `make pr-preflight` and the affected tests locally; open a draft pull request while iterating.
+4. When the change is complete, mark the pull request ready for review with a clear description. Draft primary CI only runs preflight and deliberately blocks qualification. Wait for the required checks on the ready candidate before merging.
 
 ## Error Codes
 
