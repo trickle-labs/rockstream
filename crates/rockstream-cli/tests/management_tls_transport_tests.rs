@@ -268,6 +268,36 @@ async fn call_without_management_credentials(
     }
 }
 
+async fn assert_new_unknown_management_auth_failure(
+    catalog: &DurableCatalogStore,
+    observed_event_ids: &mut std::collections::HashSet<String>,
+    rejection: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        catalog.refresh().await.unwrap();
+        let new_failures = catalog
+            .list_security_audit_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| {
+                record.action == SecurityAuditClass::AuthenticationFailure
+                    && record.actor == AuditIdentity::Unknown
+                    && observed_event_ids.insert(record.event_id.clone())
+            })
+            .count();
+        if new_failures > 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{rejection} did not produce a new authentication-failure audit"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn management_cli_connects_to_mtls_service_and_reads_exact_status() {
     let pki = TestPki::generate();
@@ -605,6 +635,7 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .into_iter()
         .map(|record| record.event_id)
         .collect::<Vec<_>>();
+    let mut observed_auth_failure_ids = prior_audit_event_ids.iter().cloned().collect();
     assert!(
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -615,6 +646,12 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .is_err(),
         "management endpoint accepted a TLS client without credentials"
     );
+    assert_new_unknown_management_auth_failure(
+        &catalog,
+        &mut observed_auth_failure_ids,
+        "TLS without client credentials",
+    )
+    .await;
     let after_missing_credentials = run_management_cli(
         binary,
         management_addr,
@@ -639,6 +676,12 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .is_err(),
         "management endpoint accepted plaintext gRPC"
     );
+    assert_new_unknown_management_auth_failure(
+        &catalog,
+        &mut observed_auth_failure_ids,
+        "plaintext gRPC",
+    )
+    .await;
     let after_plaintext = run_management_cli(
         binary,
         management_addr,
@@ -668,9 +711,17 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
             "Check the management endpoint, protocol compatibility, and server logs.",
         ));
     expected_tls_rejection_error.correlation_id.clear();
-    for (certificate, key) in [
-        (&pki.expired_cert_path, &pki.expired_key_path),
-        (&pki.untrusted_cert_path, &pki.untrusted_key_path),
+    for (rejection, certificate, key) in [
+        (
+            "expired management certificate",
+            &pki.expired_cert_path,
+            &pki.expired_key_path,
+        ),
+        (
+            "untrusted management certificate",
+            &pki.untrusted_cert_path,
+            &pki.untrusted_key_path,
+        ),
     ] {
         let output = run_management_cli(
             binary,
@@ -694,6 +745,12 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
             error == expected_tls_rejection_error || error == expected_transport_error,
             "unexpected TLS rejection envelope: {error:?}"
         );
+        assert_new_unknown_management_auth_failure(
+            &catalog,
+            &mut observed_auth_failure_ids,
+            rejection,
+        )
+        .await;
     }
 
     let (worker_certificate, worker_key) = pki.worker_certs.get(&1).unwrap();
