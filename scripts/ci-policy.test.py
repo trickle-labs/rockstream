@@ -102,6 +102,20 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("needs: docker-build", blocks["control-plane-ha"])
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
 
+    def test_merge_group_wiring_preserves_existing_admission(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("  merge_group:\n    types: [checks_requested]\n    branches: [main]\n", workflow)
+        self.assertIn("group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}", workflow)
+        self.assertIn("cancel-in-progress: true", workflow)
+        for field in ("base", "head", "tree"):
+            self.assertIn(f"merge_group_{field}: " + "$" + "{{ steps.select.outputs.merge_group_" + field + " }}", workflow)
+        self.assertIn("run: python3 -B scripts/ci-merge-group.test.py", workflow)
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        formal = blocks["formal-verify"]
+        self.assertIn('if [ "${{ github.event_name }}" = "pull_request" ]; then', formal)
+        self.assertIn('# Merge groups, pushes, tags, schedules and dispatch run the full formal suite.\n            echo "run=true" >> "$GITHUB_OUTPUT"', formal)
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
+
     def test_invalid_draft_state_fails_before_diff(self):
         for state in (None, "false", 0):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:

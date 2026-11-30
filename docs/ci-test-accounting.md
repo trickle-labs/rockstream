@@ -236,6 +236,88 @@ executed on main. Measure tree match rate, actual occupied runner time,
 first actionable failure and time to integration admission on representative
 merges before claiming savings.
 
+
+## Merge-group compatibility and admission pilot (#536)
+
+The primary CI workflow also listens to GitHub's `merge_group: checks_requested`
+event for `main`. All seven status contexts required by main's current ruleset
+(`Check`, the formal gate, both Verus platform gates, Nexmark, performance,
+and the release-binary Docker image) keep their names and existing jobs.
+Every valid merge group selects full CI, even if its component PRs were prose
+or previously green. Neither draft deferral nor shadow predictions can
+qualify a group. The version/tag-only job remains tag-only; all existing PR,
+main push, schedule, and manual triggers remain unchanged.
+
+The queue event's base and head SHAs are validated against the Actions context,
+repository and actual checkout. Selection requires the base to be an ancestor
+of the candidate and records the base, head, tree SHA and complete NUL-delimited
+net changed paths (both sides of renames). The event's base can be an earlier
+queued candidate, not necessarily the current main branch tip. The entire
+candidate tree is qualified; the recorded delta describes the event-defined
+range, not an inferred list of all queued PRs. A missing, malformed or
+unavailable identity fails selection before expensive jobs become runnable.
+The final Check, Verus and benchmark aggregators additionally require full,
+nondeferred admission and matching base/head/tree outputs on the checked-out
+candidate; ordinary dependency failures, cancellations, skips and missing jobs
+still fail as before. Old check results remain attached to their old SHA:
+GitHub's queue, not a mutable branch lookup or a custom merge command, decides
+whether a group is still current. The existing event/ref concurrency grouping
+supersedes runs for the same ref without cancelling different valid groups.
+
+Path coupling now uses the immutable event base-to-candidate diff on a merge
+group, not HEAD~1 or a moving origin/main. It rejects invalid Git diffs and
+unrepresentable paths, and the full protocol-model job always runs for a
+group. Existing per-PR model-coupling checks remain required; a combined
+delta alone is not proof that each component change had a relevant model
+update. Source-bound test, proof, image and benchmark evidence stays attached
+to the group revision. No release evidence is inferred from queue admission.
+
+Independent workflows are **not** made new required checks by this change:
+
+| Existing separate workflow families | Treatment during compatibility pilot |
+| --- | --- |
+| Real Cluster Chaos, automatic skew/elasticity, PgWire fuzz, post-ACK block crash, v0.72 durable commits | Keep existing PR/manual/scheduled triggers; not implied by group CI |
+| Fuzz runner self-test/soak, v0.72 evidence checks, offline kit and pragmatic release smoke | Keep existing path filters and event-specific evidence |
+| Coverage, dependency audit, long-duration resource and simulation soaks, safety mutations, expensive accounting/release | Keep separate scheduled/manual/tag reports and release obligations |
+
+Before expanding the queue's required contexts, maintainers must decide
+which independent workflows also need group-specific evidence, implement
+event-defined path selection (no PR-only context assumptions), and preserve
+their exact scenarios and prerequisites. Do not turn every long soak into
+a mandatory queue build, and do not claim these independent reports passed
+on a group solely because primary CI passed.
+
+### Maintainer-controlled rollout (not enabled)
+
+GitHub documents merge queues for public organization repositories and the
+`merge_group` event ([merge queue configuration](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)).
+Rockstream meets the published repository eligibility criterion, but this
+change does not enable the queue, alter the existing ruleset, or change merge
+methods. Confirm actual organization settings and branch/ruleset compatibility.
+Initially use build concurrency 1, a maximum merge group size of 1, the existing
+squash/linear-history policy, and require all checks to pass. Select a timeout
+from measured runner queues plus the full CI critical path; no arbitrary
+short timeout or bypass. Increase concurrency/group size only after evidence
+from controlled interacting candidates and failed/invalidated groups.
+
+After this PR lands, validate on a maintainer-approved, controlled main pilot
+or first on an isolated protected pilot branch. The event validator and
+trigger are intentionally main-specific: using a different pilot target
+requires an explicitly reviewed matching configuration. Confirm the seven
+existing check contexts are emitted on the group SHA, a failed group does
+not merge, superseded group results cannot admit replacements, and the final
+merged tree matches the qualified candidate. Compare observed integration
+latency and occupied runner time including cancellations. Continue full main
+CI until an explicit reviewed equivalent-input reuse policy is demonstrated.
+No estimated savings or live queue qualification is claimed here.
+
+Local regression command:
+
+```sh
+python3 -B scripts/ci-merge-group.test.py
+bash scripts/check-path-coupling.test.sh
+```
+
 ## Cost evidence
 
 The successful [baseline run 39044539905](https://github.com/trickle-labs/rockstream/actions/runs/39044539905) used revision `bbd608f0174b82cf53dfc6edb80df966154e1cb1` (the issue's source baseline is `2db59e45`). Its job timestamps total **462.75 runner-minutes**, with **159.65 minutes** from workflow creation to completion and **324.25 summed job queue-minutes** (job creation to start, including scheduling delays; this is not wall-clock queue time or billable usage). Gateway took **105.60 minutes**: image build **20.30**, the redundant conformance pass **26.25**, and accounting build/execution **56.65**. Its accounting artifact records 979 passing case IDs across 133 targets, including 11 differential cases transferred to exclusive default-feature ownership here. HA and release-image jobs separately spent 19.93 and 20.48 minutes building the same Dockerfile.

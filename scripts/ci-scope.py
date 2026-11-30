@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
@@ -98,8 +99,13 @@ def main() -> int:
         return 0
     try:
         group = {"check-benchmarks": "benchmarks", "check-verus": "verus"}.get(args.command)
-        print(check_results(json.loads(os.environ["CI_NEEDS"]), group=group))
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        needs = json.loads(os.environ["CI_NEEDS"])
+        message = check_results(needs, group=group)
+        if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+            helper = runpy.run_path(str(Path(__file__).with_name("ci-merge-group.py")))
+            helper["validate_admission"](needs)
+        print(message)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     return 0

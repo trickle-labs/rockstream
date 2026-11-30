@@ -5,7 +5,7 @@
 # must be accompanied by a corresponding touch to formal/*.fizz or
 # FIZZBEE_TEST_PLAN.md in the same commit/PR.
 #
-# Called by CI on every push and PR. Also callable locally.
+# Called by CI on every push, PR and merge group. Also callable locally.
 #
 # Usage:
 #   ./scripts/check-path-coupling.sh            # uses HEAD~1..HEAD
@@ -14,8 +14,13 @@ set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 
-# Determine the diff range.
-if [ -n "${GITHUB_BASE_REF:-}" ]; then
+# Determine the diff range. A merge group uses its immutable event base, never
+# HEAD~1 or the current (possibly advanced) origin/main.
+if [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+    GROUP_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ci-merge-group.py"
+    BASE_SHA="$(python3 -B "$GROUP_HELPER" base)"
+    RANGE="${BASE_SHA}..HEAD"
+elif [ -n "${GITHUB_BASE_REF:-}" ]; then
     # Running in a GitHub Actions PR — compare PR head against the base branch.
     BASE_SHA=$(git merge-base "origin/${GITHUB_BASE_REF}" HEAD)
     RANGE="${BASE_SHA}..HEAD"
@@ -25,15 +30,26 @@ else
     RANGE="HEAD~1..HEAD"
 fi
 
+# Obtain the complete diff before filtering: git errors must not become a pass.
+if [ "${GITHUB_EVENT_NAME:-}" = "merge_group" ]; then
+    changed_files="$(python3 -B "$GROUP_HELPER" paths)"
+else
+    changed_files="$(git diff --name-only "$RANGE")"
+fi
 # Benchmark baselines record measurements, not protocol changes.
-changed_files=$(git diff --name-only "$RANGE" 2>/dev/null \
+changed_files=$(printf '%s\n' "$changed_files" \
     | grep -v '^formal/verus/' \
     | grep -v '/benches/baseline/' || true)
 
 # Blank-line-only edits do not change protocol semantics.
 substantive_files=""
 while IFS= read -r file; do
-    if [ -n "$file" ] && ! git diff --quiet --ignore-blank-lines "$RANGE" -- "$file"; then
+    [ -n "$file" ] || continue
+    if git --literal-pathspecs diff --quiet --ignore-blank-lines "$RANGE" -- "$file"; then
+        continue
+    else
+        status=$?
+        [ "$status" -eq 1 ] || exit "$status"
         substantive_files+="${file}"$'\n'
     fi
 done < <(printf '%s\n' "$changed_files")
@@ -98,7 +114,7 @@ rust_test_only_change() {
     base_line=$(test_module_line "$RANGE_BASE" "$file")
     head_line=$(test_module_line "$RANGE_HEAD" "$file")
     [[ -n "$base_line" && -n "$head_line" ]] || return 1
-    hunks=$(git diff --unified=0 "$RANGE" -- "$file" | grep '^@@' || true)
+    hunks=$(git --literal-pathspecs diff --unified=0 "$RANGE" -- "$file" | grep '^@@' || true)
     [[ -n "$hunks" ]] || return 1
 
     while IFS= read -r header; do
