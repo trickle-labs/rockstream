@@ -28,6 +28,7 @@ use rockstream_types::data_plane::{
     DeploymentDescriptor, RuntimeExchangeMessage, RuntimeOutputDelta, RuntimeRow, ShardOutput,
     DEPLOYMENT_DESCRIPTOR_VERSION, WORKLOAD_SNAPSHOT_VERSION,
 };
+use rockstream_types::frontier::{FrontierGeneration, MembershipFrontierReport};
 use rockstream_types::identity::InternalTlsConfig;
 use rockstream_types::ids::{LeaseToken, OperatorId, ShardId, WorkerId, WorkloadId};
 use rockstream_types::lease::ShardLease;
@@ -277,8 +278,70 @@ async fn read_workload_shards(
 }
 
 pub type WorkerDeployments = Arc<RwLock<HashMap<(WorkloadId, ShardId), Arc<WorkerDeployment>>>>;
-type FrontierReportWaiter =
-    Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<Result<u64, String>>>>>;
+type FrontierReportWaiter = Arc<
+    parking_lot::Mutex<
+        Option<tokio::sync::oneshot::Sender<Result<FrontierReportResponse, String>>>,
+    >,
+>;
+
+enum FrontierReportResponse {
+    Scalar(u64),
+    Scoped {
+        scope: String,
+        generation: FrontierGeneration,
+        epoch: Option<u64>,
+    },
+}
+
+fn deliver_frontier_report_response(
+    waiter: &FrontierReportWaiter,
+    response: FrontierReportResponse,
+) {
+    if let Some(waiter) = waiter.lock().take() {
+        let _ = waiter.send(Ok(response));
+    }
+}
+
+async fn report_scoped_frontier(
+    msg_tx: &mpsc::Sender<WorkerMessage>,
+    waiter: &FrontierReportWaiter,
+    report: MembershipFrontierReport,
+) -> Result<Option<u64>, String> {
+    let expected_scope = report.scope.clone();
+    let expected_generation = report.generation;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut pending = waiter.lock();
+        if pending.is_some() {
+            return Err("a frontier report is already pending".to_owned());
+        }
+        *pending = Some(tx);
+    }
+    msg_tx
+        .send(WorkerMessage::ReportShardFrontierV2 { report })
+        .await
+        .map_err(|_| {
+            waiter.lock().take();
+            "Client channel closed".to_owned()
+        })?;
+    match rx
+        .await
+        .map_err(|_| "Control response channel closed".to_owned())?
+    {
+        Ok(FrontierReportResponse::Scoped {
+            scope,
+            generation,
+            epoch,
+        }) if scope == expected_scope && generation == expected_generation => Ok(epoch),
+        Ok(FrontierReportResponse::Scoped { .. }) => {
+            Err("control response did not match the reported scope and generation".to_owned())
+        }
+        Ok(FrontierReportResponse::Scalar(_)) => {
+            Err("received a scalar response to a scoped frontier report".to_owned())
+        }
+        Err(error) => Err(error),
+    }
+}
 
 pub(crate) fn deployment_schema(
     descriptor: &DeploymentDescriptor,
@@ -2916,6 +2979,71 @@ mod data_plane_tests {
             .expect("deployment exists");
         assert_eq!(retrieved_compactor.config().window_duration, custom_window);
     }
+
+    #[tokio::test]
+    async fn scoped_frontier_report_preserves_incomplete_and_matches_identity() {
+        use rockstream_types::frontier::ShardIncarnation;
+
+        let (msg_tx, mut messages) = mpsc::channel(1);
+        let waiter = Arc::new(parking_lot::Mutex::new(None));
+        let report = MembershipFrontierReport::new(
+            "db-a",
+            FrontierGeneration(3),
+            ShardId(7),
+            ShardIncarnation(2),
+            LeaseToken(11),
+            12,
+        );
+        let request = report.clone();
+        let pending = tokio::spawn({
+            let msg_tx = msg_tx.clone();
+            let waiter = waiter.clone();
+            async move { report_scoped_frontier(&msg_tx, &waiter, report).await }
+        });
+        assert!(matches!(
+            messages.recv().await,
+            Some(WorkerMessage::ReportShardFrontierV2 { report: sent }) if sent == request
+        ));
+        deliver_frontier_report_response(
+            &waiter,
+            FrontierReportResponse::Scoped {
+                scope: "db-a".to_owned(),
+                generation: FrontierGeneration(3),
+                epoch: None,
+            },
+        );
+        assert_eq!(pending.await.unwrap(), Ok(None));
+
+        let report = MembershipFrontierReport::new(
+            "db-a",
+            FrontierGeneration(3),
+            ShardId(7),
+            ShardIncarnation(2),
+            LeaseToken(11),
+            13,
+        );
+        let pending = tokio::spawn({
+            let msg_tx = msg_tx.clone();
+            let waiter = waiter.clone();
+            async move { report_scoped_frontier(&msg_tx, &waiter, report).await }
+        });
+        assert!(matches!(
+            messages.recv().await,
+            Some(WorkerMessage::ReportShardFrontierV2 { .. })
+        ));
+        deliver_frontier_report_response(
+            &waiter,
+            FrontierReportResponse::Scoped {
+                scope: "db-b".to_owned(),
+                generation: FrontierGeneration(3),
+                epoch: Some(13),
+            },
+        );
+        assert_eq!(
+            pending.await.unwrap(),
+            Err("control response did not match the reported scope and generation".to_owned())
+        );
+    }
 }
 
 /// Tracks a shard lease and its local active database instance.
@@ -3205,8 +3333,25 @@ impl WorkerClientHandle {
                 self.frontier_report_waiter.lock().take();
                 "Client channel closed".to_owned()
             })?;
-        rx.await
+        match rx
+            .await
             .map_err(|_| "Control response channel closed".to_owned())?
+        {
+            Ok(FrontierReportResponse::Scalar(epoch)) => Ok(epoch),
+            Ok(FrontierReportResponse::Scoped { .. }) => {
+                Err("received a scoped response to a scalar frontier report".to_owned())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Report committed progress for one configured membership scope.
+    /// `None` means that the scope does not yet have a complete frontier.
+    pub async fn report_shard_frontier_v2(
+        &self,
+        report: MembershipFrontierReport,
+    ) -> Result<Option<u64>, String> {
+        report_scoped_frontier(&self.msg_tx, &self.frontier_report_waiter, report).await
     }
 }
 
@@ -4861,9 +5006,10 @@ where
                     }
                 }
                 ControlMessage::ClusterFrontierAdvanced { epoch } => {
-                    if let Some(waiter) = frontier_report_waiter_clone.lock().take() {
-                        let _ = waiter.send(Ok(epoch));
-                    }
+                    deliver_frontier_report_response(
+                        &frontier_report_waiter_clone,
+                        FrontierReportResponse::Scalar(epoch),
+                    );
                     tracing::info!("Cluster frontier advanced to {}", epoch);
                     let dbs: Vec<rockstream_storage::ShardDb> = active_shards_clone
                         .read()
@@ -4882,6 +5028,18 @@ where
                         }
                     }
                 }
+                ControlMessage::ScopedFrontierObserved {
+                    scope,
+                    generation,
+                    epoch,
+                } => deliver_frontier_report_response(
+                    &frontier_report_waiter_clone,
+                    FrontierReportResponse::Scoped {
+                        scope,
+                        generation,
+                        epoch,
+                    },
+                ),
                 ControlMessage::OperationFailed { code, message, .. } => {
                     if let Some(waiter) = frontier_report_waiter_clone.lock().take() {
                         // Preserve the registered error code supplied by the control plane.
