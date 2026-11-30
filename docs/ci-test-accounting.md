@@ -236,6 +236,81 @@ executed on main. Measure tree match rate, actual occupied runner time,
 first actionable failure and time to integration admission on representative
 merges before claiming savings.
 
+
+## Isolated shared compiler-cache pilot (#458)
+
+The ordinary test matrix currently uses separate Rust target caches per shard.
+A compiler-result cache can potentially reuse compatible Rust compiler work
+across runners even when Cargo must regenerate its own target directory.
+It cannot eliminate linking, non-cacheable compiler invocations, native build
+scripts, test execution, or clean proof/release qualification.
+
+`Rust compiler-cache pilot` is a **manual experiment**, not a new required
+workflow. It is restricted to first-attempt `workflow_dispatch` on Rockstream
+`main`, with a read-only repository token and no persisted checkout
+credentials. No PR, push, schedule or release trigger is added. It does not
+restore or save any production Actions cache, upload Cargo home or a complete
+Cargo target tree, access remote compiler-cache credentials, or allow a
+production job to consume experimental results. The local compiler cache is
+transferred only within the same trusted run, with one-day retention and a
+2 GiB entry-content bound (plus bounded archive overhead). The consumer uses
+the local sccache backend in read-only mode. The sccache 0.18.0 Linux x86-64
+release archive is pinned by its published SHA-256 digest
+([upstream release](https://github.com/mozilla/sccache/releases/tag/v0.18.0));
+the new workflow also pins its action revisions.
+
+The producer builds two existing targets
+(`rockstream-types/test:canonical_type_tests` and
+`rockstream-plan/test:virtual_bucket_routing_tests`) in a fresh Cargo target
+directory using sccache. It executes every discovered test case, stops the
+cache server, and packages only its compiler-result entries. A separate
+Ubuntu 24.04 runner downloads the same-run archive and checks its digest,
+exact checkout, run/attempt, compiler, Cargo, lockfile, runner image and
+absolute-path compatibility. It builds the same targets without a compiler
+wrapper and then from another fresh target directory with the transferred
+cache. Both use the same locked/offline commands, test profile, warnings
+policy and serial test invocation. Dependency fetch is timed separately.
+All three executions must report identical case identities and successful
+terminal outcomes; skipped, ignored, duplicate, missing and failed cases
+are rejected. A cache hit or a successful compilation is not a test pass.
+The current experiment does not independently prove full workspace coverage.
+
+After this change lands on main, explicitly dispatch only when capacity is
+available:
+
+```sh
+gh workflow run ci-sccache-pilot.yml --ref main
+```
+
+The two jobs have 45- and 65-minute bounds, respectively, with at most one
+pilot active at once. The producer and consumer artifacts record build,
+execution, fetch, pack and restore timing, compiler cache statistics and
+archive size. Obtain upload/download duration and full runner occupancy from
+the Actions jobs/steps. The consumer report distinguishes observed cache
+hits from no hits, and a failed or missing report is inconclusive.
+
+**Do not claim savings from this initial comparison alone.** The uncached
+baseline uses a fresh target directory, not the existing warmed
+`Swatinem/rust-cache` configuration. The fixed workload is deliberately
+narrow; page-cache/order effects, runner hardware, features, paths and
+non-cacheable work may change results. Before production adoption, repeat
+on representative compatible full shards with the incumbent cache as the
+control. Compare total occupied runner time (including seed, installation,
+transfer, storage, cache reads/writes and cleanup), wall-clock latency,
+cold/warm hit rate, disk use and exact accounting evidence. Retain an
+uncached negative control; evaluate separate cache keys for toolchain,
+platform, feature/profile and trust domain.
+
+Only after a measurable net benefit and maintainer review should an ordinary
+CI job opt into a shared backend. A persistent backend must enforce a
+trusted writer/untrusted reader boundary at the service level, not merely
+a workflow-controlled flag. Never place secrets or privileged build outputs
+in a publicly readable cache or restore untrusted PR-written entries in a
+trusted job. Clean Verus phases, release qualification, benchmark admission,
+and every existing mandatory case stay unchanged by this pilot. No runner
+provisioning, purchase, credential creation or pilot dispatch is part of
+this change.
+
 ## Cost evidence
 
 The successful [baseline run 39044539905](https://github.com/trickle-labs/rockstream/actions/runs/39044539905) used revision `bbd608f0174b82cf53dfc6edb80df966154e1cb1` (the issue's source baseline is `2db59e45`). Its job timestamps total **462.75 runner-minutes**, with **159.65 minutes** from workflow creation to completion and **324.25 summed job queue-minutes** (job creation to start, including scheduling delays; this is not wall-clock queue time or billable usage). Gateway took **105.60 minutes**: image build **20.30**, the redundant conformance pass **26.25**, and accounting build/execution **56.65**. Its accounting artifact records 979 passing case IDs across 133 targets, including 11 differential cases transferred to exclusive default-feature ownership here. HA and release-image jobs separately spent 19.93 and 20.48 minutes building the same Dockerfile.
