@@ -7830,6 +7830,19 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         )
         .await
         .unwrap();
+    let secret_marker = "malformed-secret-fixture";
+    let malformed = format!("ALTER SECRET pg_auth SET (PASSWORD = '{secret_marker}'");
+    let error = client.simple_query(&malformed).await.unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "42601");
+    assert_eq!(
+        db_error.message(),
+        "[RS-2424] secret.ddl_invalid: unterminated parentheses in ALTER SECRET. Next steps: syntax: ALTER SECRET <name> SET (KEY = 'VAL', ...)"
+    );
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains(secret_marker));
     client
         .simple_query("CREATE TABLE orders (id BIGINT, amount BIGINT)")
         .await
