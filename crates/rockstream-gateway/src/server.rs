@@ -18046,6 +18046,12 @@ impl GatewayServer {
     }
 
     fn require_tls_for_auth(&self) -> std::io::Result<()> {
+        if self.handler.auth_mode == AuthMode::Off && !self.addr.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unauthenticated gateway mode is restricted to loopback addresses",
+            ));
+        }
         if self.handler.auth_mode == AuthMode::Md5 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -27045,6 +27051,31 @@ mod s4_tests {
             error.to_string(),
             "gateway OIDC and mTLS authentication require a configured TLS listener"
         );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_gateway_only_binds_to_loopback() {
+        let server = GatewayServer::with_catalog(
+            "0.0.0.0:0".parse().unwrap(),
+            Arc::new(CatalogStubs::new()),
+            Arc::new(NoopViewReader),
+        );
+        let error = server.serve_background().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "unauthenticated gateway mode is restricted to loopback addresses"
+        );
+
+        let server = GatewayServer::with_catalog(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(CatalogStubs::new()),
+            Arc::new(NoopViewReader),
+        );
+        let (address, handle) = server.serve_background().await.unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+        handle.abort();
     }
 }
 

@@ -77,11 +77,11 @@ Starts a RockStream node.
 | `--storage <dir>` | yes | — | Local storage directory for node state and artifacts. Created if missing. |
 | `--role <role>` | no | `all` | Node role. One of `all`, `control`, `worker`, `gateway`, `frontier`. An unrecognised role, or a role requiring `--control` when it is omitted, is rejected with `RS-0002`. |
 | `--control <url>` | no (required for `worker`/`frontier`) | — | Control service URL. Required for the `worker` and `frontier` roles; omitting it is rejected with `RS-0002`. |
-| `--auth <mode>` | no | `off` | Authentication mode. One of `off`, `scram`, `oidc`, `mtls`; MD5 is rejected. SCRAM requires an enabled durable login. |
+| `--auth <mode>` | no | `off` | Authentication mode. `off` is loopback-only; use `scram`, `oidc`, or `mtls` for remote listeners. SCRAM requires an enabled durable login; MD5 is rejected. |
 | `--host-id <id>` | no | — | Stable same-host identity advertised during worker registration. |
 | `--availability-zone <az>` | no | — | Availability zone advertised during worker registration. |
 | `--metrics-addr <addr>` | no | — | Metrics HTTP server listen address. |
-| `--listen <addr>` | no | `127.0.0.1:5432` | PostgreSQL wire gateway listen address. Activates the live gateway server for the `gateway` and `all` roles. |
+| `--listen <addr>` | no | `127.0.0.1:5432` | PostgreSQL wire gateway listen address. With `--auth off`, non-loopback addresses are rejected with `RS-0002`. Activates the live gateway server for the `gateway` and `all` roles. |
 | `--webhook-listen <addr>` | no | — | Independent HTTP listener for webhook ingestion. |
 | `--raft-peers <list>` | no | — | Comma-separated list of the other control nodes in this node's Raft group, `id@host:port,id@host:port`. Only meaningful for `--role=control`. |
 | `--raft-node-id <id>` | no (required with `--raft-peers`) | — | This node's id within its Raft group. |

@@ -3,6 +3,9 @@
 //! P1-P4 run without --features testcontainers (in-process gateway only).
 //! P5 (psycopg3) is gated under #[cfg(feature = "testcontainers")].
 
+#[path = "common/security_policy.rs"]
+mod security_policy;
+
 use std::sync::Arc;
 
 use rockstream_gateway::view_reader::{ViewReadStrategy, ViewReader};
@@ -31,7 +34,10 @@ impl ViewReader for NoopViewReader {
 async fn start_gateway_noop() -> (u16, tokio::task::JoinHandle<()>) {
     let catalog = Arc::new(CatalogStubs::new());
     let addr: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-    let server = GatewayServer::with_catalog(addr, catalog, Arc::new(NoopViewReader));
+    let role_catalog =
+        security_policy::role_catalog_with_authorized_builder(&catalog, "test", "test").await;
+    let server =
+        GatewayServer::with_scram_auth(addr, catalog, Arc::new(NoopViewReader), role_catalog);
     let (local_addr, handle) = server.serve_background().await.unwrap();
     (local_addr.port(), handle)
 }
@@ -39,7 +45,7 @@ async fn start_gateway_noop() -> (u16, tokio::task::JoinHandle<()>) {
 /// Connect, driving Connection in background; returns Client only.
 async fn connect_bg(port: u16) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={port} user=test dbname=test"),
+        &format!("host=127.0.0.1 port={port} user=test password=test dbname=test"),
         NoTls,
     )
     .await
@@ -58,7 +64,7 @@ async fn connect_with_notifications(
     tokio::sync::mpsc::UnboundedReceiver<tokio_postgres::Notification>,
 ) {
     let (client, mut conn) = tokio_postgres::connect(
-        &format!("host=127.0.0.1 port={port} user=test dbname=test"),
+        &format!("host=127.0.0.1 port={port} user=test password=test dbname=test"),
         NoTls,
     )
     .await
@@ -281,11 +287,11 @@ async fn test_psycopg3_listen_notify() {
     let script = format!(
         "pip install psycopg -q && python3 -c \"\
 import psycopg, threading, time\n\
-conn = psycopg.connect(host='host.docker.internal', port={port}, user='test', dbname='test', autocommit=True)\n\
+conn = psycopg.connect(host='host.docker.internal', port={port}, user='test', password='test', dbname='test', autocommit=True)\n\
 conn.execute('LISTEN events')\n\
 def notify():\n\
     time.sleep(0.5)\n\
-    c2 = psycopg.connect(host='host.docker.internal', port={port}, user='test', dbname='test', autocommit=True)\n\
+    c2 = psycopg.connect(host='host.docker.internal', port={port}, user='test', password='test', dbname='test', autocommit=True)\n\
     c2.execute(\\\"NOTIFY events, 'from-psycopg3'\\\")\n\
     c2.close()\n\
 t = threading.Thread(target=notify)\n\
