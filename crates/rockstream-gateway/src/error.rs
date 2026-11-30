@@ -478,8 +478,15 @@ mod tests {
         let error = GatewayError::Storage(rockstream_storage::StorageError::Unsupported(
             "object store rejected s3://bucket/path?token=fixture-token".to_owned(),
         ));
+        let display = error.to_string();
+        let correlation_id = display
+            .split_once("correlation_id=")
+            .and_then(|(_, value)| value.split_once(" context="))
+            .map(|(id, _)| id)
+            .expect("storage display must include a correlation ID");
+        assert!(Uuid::parse_str(correlation_id).is_ok());
         assert_eq!(
-            error.to_string(),
+            display.replace(correlation_id, "<correlation_id>"),
             "[RS-0003] storage.unavailable: Storage unavailable (detail=[REDACTED]) (correlation_id=<correlation_id> context=detail=[REDACTED]) next_steps: Verify storage directory permissions and disk space."
         );
         let occurrence = error.diagnostic_occurrence();

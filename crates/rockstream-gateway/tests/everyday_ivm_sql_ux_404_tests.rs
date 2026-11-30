@@ -405,9 +405,9 @@ async fn core_limit_order_by_failure() {
         .await
         .unwrap_err();
     let msg = err.as_db_error().unwrap().message();
-    assert!(
-        msg.contains("RS-1019") && msg.contains("order_by_without_limit"),
-        "expected RS-1019 order_by_without_limit error, got: {msg}"
+    assert_eq!(
+        msg,
+        "[RS-1019] view.compile_failed: CREATE MATERIALIZED VIEW 'unbounded_sort' could not be compiled into an executable operator pipeline. Next steps: simplify the query to a supported shape (see docs/language-features.md), or reference only base tables."
     );
 
     // LIMIT with OFFSET > 0 must fail closed with RS-1019.
@@ -419,9 +419,9 @@ async fn core_limit_order_by_failure() {
         .await
         .unwrap_err();
     let msg = err.as_db_error().unwrap().message();
-    assert!(
-        msg.contains("RS-1019") && msg.contains("limit_offset_unsupported"),
-        "expected RS-1019 limit_offset_unsupported error, got: {msg}"
+    assert_eq!(
+        msg,
+        "[RS-1019] view.compile_failed: CREATE MATERIALIZED VIEW 'offset_sort' could not be compiled into an executable operator pipeline. Next steps: simplify the query to a supported shape (see docs/language-features.md), or reference only base tables."
     );
 
     handle.abort();

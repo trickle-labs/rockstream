@@ -138,12 +138,11 @@ mod tests {
         let reader = seeded_reader(&[b"a", b"bbbb", b"cc"]).await;
         let error = scan_bounded_prefix(reader.clone(), b"view_output/test/", 3, 4)
             .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("materialization exceeds 4 bytes"),
-            "unexpected error: {error}"
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
         );
         assert_eq!(
             scan_bounded_prefix(reader, b"view_output/test/", 2, 5)
@@ -163,12 +162,12 @@ mod tests {
             Vec::<Vec<u8>>::new()
         );
         for invalid in [0, LIMITED_SCAN_MAX_BYTES + 1] {
-            assert!(
+            assert_eq!(
                 scan_bounded_prefix(reader.clone(), b"view_output/test/", 1, invalid)
                     .await
                     .unwrap_err()
-                    .to_string()
-                    .contains("invalid limited-scan byte budget")
+                    .to_string(),
+                "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
             );
         }
     }

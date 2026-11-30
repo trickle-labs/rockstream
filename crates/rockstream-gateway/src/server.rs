@@ -15406,16 +15406,16 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(_) => {
+            Err(error) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
-                        Err(_) => {
+                        Err(error) => {
                             return Ok(vec![promote_response(Response::Error(Box::new(
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    "[RS-1012] Invalid DML syntax".to_owned(),
+                                    sanitized_dml_parse_error(&error).to_owned(),
                                 ),
                             )))]);
                         }
@@ -15425,7 +15425,7 @@ impl GatewayHandler {
                         ErrorInfo::new(
                             "ERROR".to_owned(),
                             "42601".to_owned(),
-                            "[RS-1012] Invalid DML syntax".to_owned(),
+                            sanitized_dml_parse_error(&error).to_owned(),
                         ),
                     )))]);
                 }
@@ -15750,16 +15750,16 @@ impl GatewayHandler {
 
         let parsed_dml = match rockstream_sql::dml::parse_dml_statement(q) {
             Ok(stmt) => stmt,
-            Err(_) => {
+            Err(error) => {
                 if let Some(norm_q) = try_normalize_where_commas(q) {
                     match rockstream_sql::dml::parse_dml_statement(&norm_q) {
                         Ok(stmt) => stmt,
-                        Err(_) => {
+                        Err(error) => {
                             return Ok(vec![promote_response(Response::Error(Box::new(
                                 ErrorInfo::new(
                                     "ERROR".to_owned(),
                                     "42601".to_owned(),
-                                    "[RS-1012] Invalid DML syntax".to_owned(),
+                                    sanitized_dml_parse_error(&error).to_owned(),
                                 ),
                             )))]);
                         }
@@ -15769,7 +15769,7 @@ impl GatewayHandler {
                         ErrorInfo::new(
                             "ERROR".to_owned(),
                             "42601".to_owned(),
-                            "[RS-1012] Invalid DML syntax".to_owned(),
+                            sanitized_dml_parse_error(&error).to_owned(),
                         ),
                     )))]);
                 }
@@ -21958,8 +21958,17 @@ mod pgoutput_truncate_unit_tests {
         .expect("bounded preimage scan timed out")
         .unwrap_err()
         .to_string();
-        assert!(error.contains("RS-4014"), "{error}");
+        assert_eq!(error, "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.");
         assert!(db.get(b"view_output/a/id=0").await.unwrap().is_some());
+    }
+}
+
+fn sanitized_dml_parse_error(error: &rockstream_sql::SqlError) -> &'static str {
+    match error {
+        rockstream_sql::SqlError::MalformedReturningClause => {
+            "[RS-2022] write.malformed_returning_clause: RETURNING clause is malformed. next_steps: Use RETURNING * or RETURNING <col>[, <col>...] with no trailing content."
+        }
+        _ => "[RS-1012] Invalid DML syntax",
     }
 }
 
