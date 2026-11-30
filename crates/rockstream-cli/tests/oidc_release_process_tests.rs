@@ -3546,13 +3546,19 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
             expected_revision: 3,
             expected_grantor_revision: 1,
             idempotency_key: grant_operation_id.clone(),
-            preset_grants: vec![SecurityPresetGrant {
-                preset: "data_reader".to_owned(),
-                scope_json: serde_json::to_string(&PolicyScope::Namespace {
-                    namespace: "public".to_owned(),
-                })
-                .unwrap(),
-            }],
+            preset_grants: vec![
+                SecurityPresetGrant {
+                    preset: "operator".to_owned(),
+                    scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+                },
+                SecurityPresetGrant {
+                    preset: "data_reader".to_owned(),
+                    scope_json: serde_json::to_string(&PolicyScope::Namespace {
+                        namespace: "public".to_owned(),
+                    })
+                    .unwrap(),
+                },
+            ],
             scoped_grants: vec![SecurityActionGrant {
                 action: "backup_create".to_owned(),
                 scope_json: serde_json::to_string(&backup_scope).unwrap(),
@@ -3571,6 +3577,22 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     );
     assert_eq!(grant_operation.phase, "security_policy_committed");
     tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let allowed_operator_rows = client
+        .query(
+            "SELECT id, amount FROM orders ORDER BY id, amount NULLS LAST",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, Option<i64>>(1)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        allowed_operator_rows,
+        [(7, Some(70)), (7, Some(70)), (9, None)],
+        "operator plus the scoped data-reader preset must retain business-data access"
+    );
 
     let mut pooled_config = tokio_postgres::Config::new();
     pooled_config
