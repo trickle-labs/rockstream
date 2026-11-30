@@ -761,7 +761,7 @@ async fn postgres_cdc_pgoutput_backfill_live_update_and_restart_reach_pgwire() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert_eq!(blocked, (Some("BLOCKED".to_string()), Some("[RS-2026] query.query_time_execution_failed: query-time execution failed: source-backed backfill: RS-4001: source I/O error: RS-4001: source I/O error: RS-4010: durable source checkpoint operation failed: unsupported operation: injected view output write failure; next steps: keep the source paused, recover the highest committed checkpoint, then retry. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.".to_string())));
+    assert_eq!(blocked, (Some("BLOCKED".to_string()), Some("[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view.".to_string())));
     assert_eq!(read_order_total(&client).await, vec!["96".to_string()]);
     assert_eq!(
         read_order_rows(&client, "orders").await,

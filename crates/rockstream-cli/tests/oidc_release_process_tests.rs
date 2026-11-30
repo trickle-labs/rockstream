@@ -3105,17 +3105,7 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .expect("registered error includes diagnostic context");
     assert!(uuid::Uuid::parse_str(correlation_id).is_ok());
     let expected_message = format!(
-        "[RS-2026] query.query_time_execution_failed: Query-time DataFusion planning or execution failed for an ad hoc query (detail=deploy distributed view stale_view: RS-2401: asserted user actor is no longer authorized for this operation and scope; {}) (correlation_id=<uuid> context=detail=deploy distributed view stale_view: RS-2401: asserted user actor is no longer authorized for this operation and scope; {}) next_steps: {}",
-        rockstream_types::error_code::ErrorDescriptor::lookup(
-            rockstream_types::error_code::RS_2401
-        )
-        .unwrap()
-        .default_next_steps,
-        rockstream_types::error_code::ErrorDescriptor::lookup(
-            rockstream_types::error_code::RS_2401
-        )
-        .unwrap()
-        .default_next_steps,
+        "[RS-2026] query.query_time_execution_failed: Query-time DataFusion planning or execution failed for an ad hoc query (detail=[REDACTED]) (correlation_id=<uuid> context=detail=[REDACTED]) next_steps: {}",
         descriptor.default_next_steps
     );
     assert_eq!(

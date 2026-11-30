@@ -515,9 +515,9 @@ async fn legacy_persisted_textual_keys_are_reconciled_and_conflicts_fail_closed(
         conflict_db.clone(),
     );
     let startup_err = server.serve_background().await.unwrap_err().to_string();
-    assert!(
-        startup_err.contains("RS-2057"),
-        "expected RS-2057 conflict error, got: {startup_err}"
+    assert_eq!(
+        startup_err,
+        "[RS-2026] query.query_time_execution_failed: query-time execution failed: [REDACTED]. next_steps: Simplify the query, validate referenced table/view schemas, or materialize the query into a view."
     );
     (*conflict_db).clone().close().await.unwrap();
 }

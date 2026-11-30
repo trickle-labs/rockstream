@@ -356,13 +356,9 @@ async fn test_update_returning_negative_malformed_returns_rs2022() {
         .await
         .unwrap_err();
 
-    let err_str = err.to_string();
     let db_err_msg = err.as_db_error().map(|e| e.message()).unwrap_or("");
-    assert!(
-        err_str.contains("RS-2022")
-            || err_str.contains("malformed")
-            || db_err_msg.contains("RS-2022")
-            || db_err_msg.contains("malformed"),
-        "Expected RS-2022 malformed returning clause error, got: {err_str} (db_msg: {db_err_msg})"
+    assert_eq!(
+        db_err_msg,
+        "[RS-2022] write.malformed_returning_clause: RETURNING clause is malformed. next_steps: Use RETURNING * or RETURNING <col>[, <col>...] with no trailing content."
     );
 }
