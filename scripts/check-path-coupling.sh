@@ -43,20 +43,21 @@ changed_files=$(printf '%s\n' "$raw_changed_files" \
     | grep -v '^formal/verus/' \
     | grep -v '/benches/baseline/' || true)
 
-# Blank-line-only edits do not change protocol semantics.
+# Blank-line-only edits do not change protocol semantics. Git's --quiet
+# and --exit-code report raw differences even when --ignore-blank-lines
+# suppresses the patch. Inspect the filtered patch and check Git's status
+# separately, retaining additions, deletions, mode changes and binary diffs.
 substantive_files=""
 while IFS= read -r file; do
     [ -n "$file" ] || continue
-    if git --literal-pathspecs diff --quiet --no-renames --no-ext-diff --no-textconv --ignore-blank-lines "$RANGE" -- "$file"; then
-        continue
+    if patch=$(git --literal-pathspecs diff --patch --no-color --no-renames --no-ext-diff --no-textconv --ignore-blank-lines "$RANGE" -- "$file"); then
+        [ -n "$patch" ] || continue
     else
         status=$?
-        if [ "$status" -ne 1 ]; then
-            echo "check-path-coupling: could not inspect changed path" >&2
-            exit "$status"
-        fi
-        substantive_files+="${file}"$'\n'
+        echo "check-path-coupling: could not inspect changed path" >&2
+        exit "$status"
     fi
+    substantive_files+="${file}"$'\n'
 done < <(printf '%s\n' "$changed_files")
 changed_files="${substantive_files%$'\n'}"
 
