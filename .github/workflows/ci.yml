@@ -177,6 +177,8 @@ jobs:
         run: python3 -B scripts/ci-preflight.test.py
       - name: CI timing-report self-tests
         run: python3 -B scripts/ci-run-metrics.test.py
+      - name: CI isolated compiler-cache pilot self-tests
+        run: python3 -B scripts/ci-sccache-pilot.test.py
       - name: CI prose-only scope and required-check self-tests
         run: python3 -B scripts/ci-scope.test.py
       - name: CI post-merge audit self-tests
