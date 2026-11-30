@@ -98,7 +98,16 @@ def main() -> int:
         return 0
     try:
         group = {"check-benchmarks": "benchmarks", "check-verus": "verus"}.get(args.command)
-        print(check_results(json.loads(os.environ["CI_NEEDS"]), group=group))
+        message = check_results(json.loads(os.environ["CI_NEEDS"]), group=group)
+        if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+            subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("ci-merge-group.py")), "check"],
+                check=True,
+            )
+        print(message)
+    except subprocess.CalledProcessError:
+        print("::error::Merge-group admission identity did not validate", file=sys.stderr)
+        return 1
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1

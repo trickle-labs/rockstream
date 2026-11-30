@@ -237,6 +237,69 @@ first actionable failure and time to integration admission on representative
 merges before claiming savings.
 
 
+
+### Merge-queue compatibility (#536)
+
+Primary CI accepts the GitHub `merge_group: checks_requested` event for
+`main`, in addition to its unchanged PR, main push, tag, schedule and manual
+triggers. A group always selects **full, non-deferred** qualification, even
+if its net diff contains only allowlisted prose or is empty. No status context,
+test ownership, feature/service requirement or proof/benchmark threshold is
+changed. The GitHub queue is **not enabled by this change**.
+
+The selector validates the event repository, action, queue ref, immutable
+base/head SHA, checked-out head, tree and base ancestry. It records the
+complete net base-to-candidate path set (NUL-delimited Git diff, no rename
+inference) and group identity in `ci-selection.json`. It publishes a
+base/head/tree identity token to the existing aggregates. The `Check`,
+benchmark and Verus aggregate gates revalidate their own checked-out candidate
+and require matching full admission before reporting success; skipped,
+cancelled, missing or failed mandatory work remains fatal. Missing or
+malformed event identity, unavailable ancestry, invalid diff or a stale
+selection fails closed. GitHub owns queue ref lifecycle and applies status
+checks to the group SHA; a green obsolete group must not qualify its
+replacement. Concurrency remains per event/ref, not a single shared queue
+across all group refs.
+
+The coordination path-coupling checker now uses the validated group base and
+candidate, not `HEAD~1` or a moving branch tip. It inspects the net changes
+of the entire group, including both sides of renames and deletions; ambiguous
+line-breaking/control-character paths fail rather than being silently
+excluded. Git diff errors are not interpreted as an empty diff. The group
+check does not prove individual PR model coupling: the existing required PR
+check remains necessary. Formal verification runs its full suite for queue
+candidates; source-bound accounting, Docker/HA image identity, Verus,
+security release-process tests and performance checks retain their actual
+candidate revision. Tag alignment remains tag-only.
+
+All seven contexts in the main ruleset (Check, Formal verify, both Verus
+platform contexts, Nexmark, performance regression and Docker image) are
+emitted by this workflow. The existing separate workflows retain their
+triggers: PgWire PR fuzz, fuzz-runner self-tests, real-cluster chaos,
+automatic skew, post-ACK block crash, v0.72 durable commit/evidence/smoke/
+offline reproduction, scheduled coverage/soaks/dependency audit/mutation
+and expensive release accounting. None is newly implied by green group
+CI; a release or safety claim requiring them still needs explicit evidence
+on the intended source. Primary CI uses a read-only repository token
+(contents read, Actions read for the test matrix) rather than allowing
+candidate code Actions-write access. Existing runner/cache mechanisms are
+unchanged; verify ref-scoped cache isolation and permissions in the hosted
+pilot.
+
+Local regression controls are in `scripts/ci-merge-group.test.py` and the
+existing lane/path-coupling tests. Before changing the ruleset, have a
+maintainer verify availability, the seven required contexts, squash/rebase
+compatibility and independent safety evidence requirements, then perform a
+bounded hosted pilot with low build concurrency, only non-failing PRs
+eligible, and a status timeout chosen from measured full-CI durations.
+Exercise interacting PRs, base advancement, replacement groups, failed
+checks, changed or removed paths, and missing evidence. Record group SHA/tree
+and final merged SHA/tree, timing, cancellation and all required conclusions;
+keep main push CI, PR CI and all release gates enabled until the results
+are reviewed. Do not interpret equal trees alone as equivalent
+revision-bound qualification. See [GitHub's merge queue guidance](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue)
+for administration; this PR does not change any settings or queue a PR.
+
 ## Isolated shared compiler-cache pilot (#458)
 
 The ordinary test matrix currently uses separate Rust target caches per shard.
