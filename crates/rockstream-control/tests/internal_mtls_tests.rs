@@ -70,6 +70,7 @@ fn delegated_view_request() -> DeploymentRequest {
 
 fn sign_delegated_view_request(
     principal_id: PrincipalId,
+    policy_revision: u64,
     request: &DeploymentRequest,
     secret_use_scopes: &[PolicyScope],
 ) -> String {
@@ -83,7 +84,7 @@ fn sign_delegated_view_request(
     signer
         .issue(
             principal_id,
-            1,
+            policy_revision,
             SecurityAction::ViewAuthor,
             PolicyScope::Resource {
                 namespace: request.namespace.clone(),
@@ -537,7 +538,7 @@ async fn worker_secret_tokens_are_workload_bound_and_recheck_current_grants() {
     gateway
         .deploy_delegated(
             request.clone(),
-            &sign_delegated_view_request(PrincipalId(2), &request, &[]),
+            &sign_delegated_view_request(PrincipalId(2), 1, &request, &[]),
         )
         .await
         .unwrap();
@@ -587,7 +588,8 @@ async fn worker_secret_tokens_are_workload_bound_and_recheck_current_grants() {
     .await
     .unwrap();
 
-    let assertion = sign_delegated_view_request(PrincipalId(2), &request, &[worker_secret_scope()]);
+    let assertion =
+        sign_delegated_view_request(PrincipalId(2), 2, &request, &[worker_secret_scope()]);
     gateway
         .deploy_delegated(request.clone(), &assertion)
         .await
@@ -697,7 +699,7 @@ async fn gateway_actor_assertion_intersects_current_durable_policy() {
     )
     .unwrap();
     let request = delegated_view_request();
-    let assertion = sign_delegated_view_request(PrincipalId(1), &request, &[]);
+    let assertion = sign_delegated_view_request(PrincipalId(1), 1, &request, &[]);
 
     let service = ControlService::new(TopologyCatalog::new())
         .with_security_catalog(auth.catalog.clone())
@@ -741,7 +743,7 @@ async fn gateway_actor_assertion_allows_independent_scoped_grant() {
     )
     .unwrap();
     let request = delegated_view_request();
-    let assertion = sign_delegated_view_request(PrincipalId(2), &request, &[]);
+    let assertion = sign_delegated_view_request(PrincipalId(2), 1, &request, &[]);
 
     let service = ControlService::new(TopologyCatalog::new())
         .with_security_catalog(auth.catalog.clone())
