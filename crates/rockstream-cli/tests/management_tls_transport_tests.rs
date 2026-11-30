@@ -1050,7 +1050,19 @@ async fn management_release_process_authenticates_and_authorizes_real_cli_reques
         .collect::<Vec<_>>();
     assert!(
         auth_failures.len() >= 4,
-        "expected an authentication failure for each rejected transport attempt"
+        "expected authentication failure records for the rejected transport attempts"
+    );
+    assert!(auth_failures
+        .iter()
+        .all(|record| record.event_id.starts_with("management-authn-") && record.timestamp_ms > 0));
+    let event_ids = auth_failures
+        .iter()
+        .map(|record| record.event_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        event_ids.len(),
+        auth_failures.len(),
+        "authentication failure event IDs must be unique"
     );
     for record in &mut auth_failures {
         record.event_id = "<event-id>".to_owned();
