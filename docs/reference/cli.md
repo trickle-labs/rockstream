@@ -763,7 +763,7 @@ Options
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | keep | — | --keep | KEEP | no | — | true, false | Retain demo storage directory after execution |
-| listen | — | --listen | LISTEN | no | 127.0.0.1:0 | — | PostgreSQL wire gateway listen address; unauthenticated `off` mode requires a loopback address |
+| listen | — | --listen | LISTEN | no | 127.0.0.1:0 | — | PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002 |
 | scenario | — | --scenario | SCENARIO | no | orders | — | Demo scenario to execute (default: orders) |
 | step_delay_ms | — | --step-delay-ms | STEP_DELAY_MS | no | 0 | — | Optional presentation delay in milliseconds between scenario steps (max 5000) |
 | storage | — | --storage | STORAGE | no | — | — | Storage directory for local state and artifacts |
@@ -1731,7 +1731,7 @@ Options
 
 | Name | Short | Long | Value | Required | Default | Values | Description |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| auth | — | --auth | AUTH | no | — | off, scram, md5, oidc, mtls | `off` is loopback-only; remote listeners need SCRAM, OIDC, or mTLS. SCRAM requires an enabled durable login; OIDC requires an issuer, audience, JWKS URL, and gateway TLS. OIDC accepts RS256 tokens up to 16 KiB and JWKS responses up to 1 MiB and 100 keys. Key cache TTL is at most 60 seconds (honoring shorter issuer lifetimes); fetches time out after 5 seconds and retry transient transport, 429, or server failures once after 250 milliseconds. Expired keys are never used. mTLS requires its gateway credentials; MD5 is rejected. Omitted uses `[auth].mode` |
+| auth | — | --auth | AUTH | no | — | off, scram, md5, oidc, mtls | Authentication mode. `off` is loopback-only; remote listeners require SCRAM, OIDC, or mTLS. SCRAM requires an enabled durable login; OIDC requires an issuer, audience, JWKS URL, and gateway TLS. OIDC accepts RS256 tokens up to 16 KiB and JWKS responses up to 1 MiB and 100 keys. Key cache TTL is at most 60 seconds (honoring shorter issuer lifetimes); fetches time out after 5 seconds and retry transient transport, 429, or server failures once after 250 milliseconds. Expired keys are never used. mTLS requires its gateway credentials; MD5 is rejected. Omitted uses `[auth].mode` |
 | availability_zone | — | --availability-zone | AVAILABILITY_ZONE | no | — | — | Availability zone advertised during worker registration |
 | checkpoint_retention_count | — | --checkpoint-retention-count | CHECKPOINT_RETENTION_COUNT | no | — | — |  |
 | control | — | --control | CONTROL | no | — | — | Control service URL (required for the worker, frontier, and compactor roles) |
@@ -1743,7 +1743,7 @@ Options
 | exchange_force_durable | — | --exchange-force-durable | EXCHANGE_FORCE_DURABLE | no | false | true, false |  |
 | exchange_spill_threshold_mb | — | --exchange-spill-threshold-mb | EXCHANGE_SPILL_THRESHOLD_MB | no | — | — |  |
 | host_id | — | --host-id | HOST_ID | no | — | — | Stable same-host identity advertised during worker registration |
-| listen | — | --listen | LISTEN | no | 127.0.0.1:5432 | — | PostgreSQL wire gateway listen address; unauthenticated `off` mode requires a loopback address |
+| listen | — | --listen | LISTEN | no | 127.0.0.1:5432 | — | PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002 |
 | management_addr | — | --management-addr | MANAGEMENT_ADDR | no | — | — | Address the typed management RPC listener binds to |
 | max_exchange_compression_states | — | --max-exchange-compression-states | MAX_EXCHANGE_COMPRESSION_STATES | no | — | — |  |
 | metrics_addr | — | --metrics-addr | METRICS_ADDR | no | — | — | Metrics HTTP server listen address |
