@@ -9,7 +9,7 @@ pub enum Role {
     Admin,
 }
 
-/// An ACL grant entry persisted under catalog/acl/<namespace>/<principal>.
+/// Legacy ACL grant entry; the current in-memory store does not persist it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclEntry {
     pub principal: String, // JWT sub or cert CN
