@@ -10076,6 +10076,15 @@ async fn wrong_node_certificate_is_rejected_by_release_control_process() {
     let security_audit = recovered.list_security_audit_records().await.unwrap();
     let rejections = &security_audit[audit_before.len()..];
     assert!(!rejections.is_empty());
+    let rejection_event_ids = rejections
+        .iter()
+        .map(|record| record.event_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        rejection_event_ids.len(),
+        rejections.len(),
+        "wrong-node rejection event IDs must be unique"
+    );
     for rejection in rejections {
         assert!(rejection.event_id.starts_with("node-identity-rejection:"));
         assert!(rejection.timestamp_ms > 0);
