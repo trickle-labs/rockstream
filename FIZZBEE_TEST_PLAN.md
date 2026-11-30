@@ -1103,8 +1103,12 @@ These are focused implementation and release-process checks; broader sustained
 pressure qualification and assembled #307 evidence remain outstanding.
 For supported artifact stores, startup removes expired artifacts before the
 management listener binds; the control listener binds after management startup
-returns. This changes readiness ordering without adding a distributed state
-transition.
+returns. If cleanup reports `StorageUnavailable`, startup waits one second and
+retries once with a fresh timestamp; a second failure aborts
+startup before either listener binds. `startup_artifact_cleanup_retries_transient_listing_failure`
+checks recovery, while `artifact_cleanup_fails_closed_when_prefix_listing_is_unavailable`
+checks persistent failure. This changes readiness ordering without adding a
+distributed state transition.
 
 The v0.73 principal, grant, and audit changes persist reviewed policy revisions
 with their mutation audit records through the durable catalog. The
