@@ -22,7 +22,8 @@ on:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Keep active main qualification runs intact so aggregate gates do not see cancelled prerequisites.
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -774,7 +775,7 @@ jobs:
   benchmark:
     name: Performance-regression gate (ops/storage/runtime/control)
     needs: [ci-policy, benchmark-suites]
-    if: always() && needs.ci-policy.outputs.deferred != 'true'
+    if: always() && needs.ci-policy.outputs.deferred != 'true' && needs.benchmark-suites.result != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
