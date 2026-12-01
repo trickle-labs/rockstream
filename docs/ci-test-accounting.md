@@ -368,3 +368,129 @@ or the frozen release-process qualification required for #132.
 ## Boundaries
 
 The libtest accounting report proves that tests were selected and reported results, **not** that a test's assertions faithfully exercise production behavior (see [test-suite audit](test-suite-audit-2026-09-21.md)). Benchmarks, doctests, cargo-fuzz engine execution, FizzBee, Verus, and long-lived soak reports are tracked by their separate existing tools; they cannot be inferred from this test-case manifest. A test that silently early-returns without printing a skip cannot be proven to execute its claimed scenario by libtest alone: such tests need explicit scenario assertions and fail-closed prerequisites. CI sets `ROCKSTREAM_REQUIRE_DOCKER=1` on Docker-owned test suites and preflights the daemon.
+
+## Advisory impact analysis (#458)
+
+Full-scope CI for ready PRs now records a `ci-impact-shadow` artifact from the
+existing quality job. This is **shadow-only**: no workflow or required check reads this
+report to decide whether to run, pass, or merge. Existing full/prose selection,
+test ownership, feature and service requirements, formal proofs, clean
+cross-platform qualification, benchmarks, Docker, HA and release requirements
+remain unchanged. Independent workflows are outside this model and unchanged.
+
+The classifier (`scripts/ci-impact-shadow.py`) checks the exact candidate
+checkout and base ancestry, obtains a NUL-delimited complete Git diff without
+rename inference, and reads live workspace Cargo metadata without resolving or
+downloading dependencies. The model includes all declared local dependency
+edges, including optional, target-specific, build, development and renamed
+dependencies. Reverse transitive closure includes cycles. The existing
+inventory's actual target assignment and job selection determine impacted
+accounted PR jobs, including explicit target owners and supplemental selections.
+If any target's package is affected, the entire owner job is selected.
+
+The initial model accepts only added or modified regular Rust files beneath
+`src/`, `tests/` or `benches/` in known product crates. A deletion (including
+the old side of a rename), manifest, lockfile, build script, fixture, contract,
+proof outside those crate paths, vendored code, ordinary documentation,
+workflow or unknown input yields full fallback. A dirty or mismatched
+checkout, incomplete diff, unsupported metadata, unresolved local dependency,
+invalid inventory or timeout also produces no omission proposal.
+
+Interpret the revision-bound JSON report as follows:
+
+- `all_accounted_pr_jobs`: the existing accounting job universe; all actual
+  admission conditions remain unchanged.
+- `graph_selected_pr_jobs`: jobs with at least one target in the changed
+  package or its reverse dependency closure.
+- `graph_unaffected_pr_jobs`: jobs not reached by the declared Cargo graph,
+  **not** proof of independence.
+- `review_candidate_pr_jobs` and `review_candidate_target_ids`: the smaller
+  investigation-only set drawn from workspace, crates and ops shards.
+  Gateway, PostgreSQL differential, simulation, HA, oracle, storage/SQL and
+  non-accounting qualification remain held regardless of the graph. Storage/SQL
+  has a separate post-ack ENOSPC evidence step outside target accounting.
+- `hypothetical_retained_pr_jobs`: the accounting jobs remaining after this
+  hypothetical selection, not the jobs actually executed.
+- `full_fallback` (or no report): no proposed omission. The report has no
+  authority to approve a candidate.
+
+Reproduce on a clean checkout of the exact candidate, with its actual base
+as an ancestor (do not substitute an unrelated branch tip):
+
+```sh
+python3 -B scripts/ci-impact-shadow.py --base "$BASE_SHA" --revision "$CANDIDATE_SHA"
+python3 -B scripts/ci-impact-shadow.test.py
+```
+
+Before proposing any narrower admission policy, gather shadow artifacts from
+representative ready code PRs that still execute the existing full CI. Join
+reports to the same candidate revision's accounting artifacts and complete job
+outcomes/timing report. Compare the exact candidate target identities and actual
+test execution evidence, and count failures in would-be deferred jobs as
+counterexamples to the proposal. Missing, cancelled, incomplete, or
+revision-mismatched artifacts are inconclusive. A green sample is not proof
+that the dependency model is complete; cross-crate includes, spawned binaries,
+generated inputs, feature interaction and non-Cargo safety/contract edges need
+separate analysis and negative controls before any omission is enabled.
+Measure candidate job execution minutes separately from workflow wall time;
+shadow reports alone do not establish latency savings. Review any future policy
+change with the maintainers and keep the existing fail-closed gate until then.
+
+### Compare shadow predictions to completed CI evidence
+
+The shadow report schema v2 records the PR head, actual tested candidate revision,
+repository, Actions run and attempt, raw test-policy digest, and the complete
+expected target/feature/service inventory for every accounted PR job. Execution
+accounting records the same run identity and policy digest. These are evidence
+joins, not new qualification gates.
+
+On a maintainer checkout with authenticated read access through GitHub CLI, collect
+one **completed primary PR CI run, first attempt only** into a new local directory:
+
+```sh
+python3 -B scripts/ci-impact-compare.py --run-id "$RUN_ID" --bundle "target/impact-$RUN_ID"
+```
+
+Reproduce the comparison from the saved JSON, without network access:
+
+```sh
+python3 -B scripts/ci-impact-compare.py --bundle "target/impact-$RUN_ID"
+python3 -B scripts/ci-impact-compare.test.py
+```
+
+The collector reads the run, all pages of attempt-specific job metadata, lane
+selection, shadow report and all eleven accounting artifacts. It neither starts
+a workflow nor changes remote state. Do not commit the raw evidence bundle: test
+accounting artifacts can contain captured diagnostic text. The comparison prints
+case IDs and counts, not captured test errors or logs. The initial implementation
+rejects reruns, including partial reruns, rather than mixing artifacts reused
+across attempts. Older reports lacking provenance and expired/missing evidence
+are inconclusive; keep the first-attempt bundle while artifacts are available.
+
+The JSON verdict is advisory:
+
+- `observed_green`: complete full-scope green CI with matching run, revision,
+  policy, target identities, features, services, unique case IDs and terminal
+  accounting totals. Known limitations are checked against the recorded policy
+  and counted separately from executed passes. This verifies consistency of
+  evidence, not an independent proof that libtest discovery or the test
+  assertions cover every possible dependency.
+- `counterexample`: a would-be deferred job actually failed and its accounting
+  evidence matches the selected run and expected targets. A job-level failure
+  can reflect infrastructure or reporting rather than a product regression;
+  inspect the recorded failed case IDs and distinguish these when triaging.
+  A valid counterexample remains visible even if another artifact is absent.
+- `inconclusive`: missing, stale, malformed, cancelled, unexpected or incomplete
+  evidence, unsupported run/attempt, or full CI not green. A failed job with
+  missing accounting is visible in the job status but is not a confirmed case
+  counterexample. No potential savings total is credited.
+- `no_proposal`: a conservative fallback or a complete observation with no
+  candidate jobs.
+
+Only a complete full green observation yields comparable whole-run execution
+seconds and hypothetical candidate-job seconds/fraction. These are observed
+occupied runner seconds, **not** queue time, billing, predicted wall-clock
+speedup, or proof that omitting the jobs is safe. Divide seconds by 60 for
+runner-minutes. The comparator is deliberately an operator-side, read-only
+tool: CI only runs its self-tests, with no new runner job or permissions.
+No workflow reads this verdict or uses it to authorize omissions.
