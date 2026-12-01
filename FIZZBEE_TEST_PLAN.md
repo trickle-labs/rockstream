@@ -797,6 +797,15 @@ the raw message. `client::data_plane_tests::invalid_control_message_log_has_exac
 asserts the complete log record. No coordinator or worker state transitions
 change, so the existing model assumptions remain unchanged.
 
+PR #544 (issue #303) also requires a delegated actor assertion's signed policy
+revision to match the current persisted principal revision before checking its
+grants. Stale assertions are denied and durably audited; this authorization
+check does not change coordinator, worker, lease, or epoch transitions, so
+M1–M7 do not model it. The release-process regression
+`delegated_actor_policy_is_rechecked_by_release_control_process` checks a
+previously allowed assertion after a grant revision change and verifies the
+denial audit and principal state after restart.
+
 PR #477 (issue #302) adds management creation of scoped service principals.
 The request requires cluster grant-management authority, the reviewed grantor
 revision, and a canonical UUID bound to the request fingerprint; the durable
@@ -819,6 +828,10 @@ restarts the control process between creation, deletion, and exact replay, then
 checks that replay leaves the complete deletion-correlated audit records
 unchanged. This security-catalog mutation does not change the coordinator,
 worker, lease, or epoch transitions modeled by M1–M7.
+
+The legacy ACL documentation clarification records that `AclStore` is
+in-memory and has no catalog reader or writer. It changes no coordinator,
+worker, lease, or epoch state transition and adds no formal guarantee.
 
 PR #420 (issue #400) completes the direct distributed execution path across
 `rockstream-control`, `rockstream-runtime`, `rockstream-storage`, and
@@ -1103,8 +1116,12 @@ These are focused implementation and release-process checks; broader sustained
 pressure qualification and assembled #307 evidence remain outstanding.
 For supported artifact stores, startup removes expired artifacts before the
 management listener binds; the control listener binds after management startup
-returns. This changes readiness ordering without adding a distributed state
-transition.
+returns. If cleanup reports `StorageUnavailable`, startup waits one second and
+retries once with a fresh timestamp; a second failure aborts
+startup before either listener binds. `startup_artifact_cleanup_retries_transient_listing_failure`
+checks recovery, while `artifact_cleanup_fails_closed_when_prefix_listing_is_unavailable`
+checks persistent failure. This changes readiness ordering without adding a
+distributed state transition.
 
 The v0.73 principal, grant, and audit changes persist reviewed policy revisions
 with their mutation audit records through the durable catalog. The

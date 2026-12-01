@@ -1694,7 +1694,7 @@
           {
             "name": "listen",
             "long": "listen",
-            "help": "PostgreSQL wire gateway listen address",
+            "help": "PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002",
             "required": false,
             "value_name": "LISTEN",
             "default_value": "127.0.0.1:0"
@@ -3908,7 +3908,7 @@
           {
             "name": "auth",
             "long": "auth",
-            "help": "Authentication mode. SCRAM requires an enabled durable login; OIDC requires an issuer, audience, JWKS URL, and gateway TLS. OIDC accepts RS256 tokens up to 16 KiB and JWKS responses up to 1 MiB and 100 keys. Key cache TTL is at most 60 seconds (honoring shorter issuer lifetimes); fetches time out after 5 seconds and retry transient transport, 429, or server failures once after 250 milliseconds. Expired keys are never used. mTLS requires its gateway credentials; MD5 is rejected. Omitted uses `[auth].mode`",
+            "help": "Authentication mode. `off` is loopback-only; remote listeners require SCRAM, OIDC, or mTLS. SCRAM requires an enabled durable login; OIDC requires an issuer, audience, JWKS URL, and gateway TLS. OIDC accepts RS256 tokens up to 16 KiB and JWKS responses up to 1 MiB and 100 keys. Key cache TTL is at most 60 seconds (honoring shorter issuer lifetimes); fetches time out after 5 seconds and retry transient transport, 429, or server failures once after 250 milliseconds. Expired keys are never used. mTLS requires its gateway credentials; MD5 is rejected. Omitted uses `[auth].mode`",
             "required": false,
             "value_name": "AUTH",
             "possible_values": [
@@ -4009,7 +4009,7 @@
           {
             "name": "listen",
             "long": "listen",
-            "help": "PostgreSQL wire gateway listen address",
+            "help": "PostgreSQL wire gateway listen address. With authentication off, non-loopback addresses are rejected with RS-0002",
             "required": false,
             "value_name": "LISTEN",
             "default_value": "127.0.0.1:5432"
@@ -5095,7 +5095,7 @@
         "key": "auth.mode",
         "data_type": "String",
         "default_value": "off",
-        "description": "Explicit --auth selects off, SCRAM, OIDC, or gateway mTLS. SCRAM requires an enabled durable login; OIDC uses RS256 with a 16 KiB token limit; gateway mTLS requires its settings. MD5 is rejected.",
+        "description": "`off` is restricted to numeric loopback listeners; remote listeners require SCRAM, OIDC, or gateway mTLS. SCRAM requires an enabled durable login; OIDC uses RS256 with a 16 KiB token limit; gateway mTLS requires its settings. MD5 is rejected.",
         "deprecated": false,
         "env_var": "ROCKSTREAM_AUTH_MODE",
         "source_origin": "rockstream-types::config::AuthSection"
@@ -5239,7 +5239,7 @@
         "key": "server.listen_addr",
         "data_type": "String",
         "default_value": "127.0.0.1:5432",
-        "description": "PostgreSQL wire protocol server listen address",
+        "description": "PostgreSQL wire listen address. When `auth.mode` is `off`, this must be a numeric loopback address; otherwise startup fails with RS-0002.",
         "deprecated": false,
         "env_var": "ROCKSTREAM_LISTEN_ADDR",
         "source_origin": "rockstream-runtime::server"

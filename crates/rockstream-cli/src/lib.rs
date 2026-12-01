@@ -820,7 +820,9 @@ pub async fn run_security_recover_admin(
 fn gateway_start_error(context: &str, bind_next_steps: &str, error: std::io::Error) -> CliError {
     let message = error.to_string();
     if error.kind() == std::io::ErrorKind::InvalidInput {
-        let next_steps = if message.starts_with("SCRAM requires") {
+        let next_steps = if message.starts_with("unauthenticated gateway mode") {
+            "Use a loopback listener for local development, or configure SCRAM, OIDC, or mTLS for remote access."
+        } else if message.starts_with("SCRAM requires") {
             "Provision an enabled SCRAM login in the recovered durable catalog before starting the gateway."
         } else {
             "Configure the required gateway authentication and TLS prerequisites before starting."
@@ -4048,6 +4050,22 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "RS-0002 unknown auth mode `invalid`\n  next steps: Pass a supported authentication mode: off, scram, oidc, or mtls."
+        );
+    }
+
+    #[test]
+    fn remote_unauthenticated_gateway_error_has_actionable_next_steps() {
+        let error = gateway_start_error(
+            "gateway startup",
+            "",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unauthenticated gateway mode is restricted to loopback addresses",
+            ),
+        );
+        assert_eq!(
+            error.to_string(),
+            "RS-0002 gateway startup rejected: unauthenticated gateway mode is restricted to loopback addresses\n  next steps: Use a loopback listener for local development, or configure SCRAM, OIDC, or mTLS for remote access."
         );
     }
 
