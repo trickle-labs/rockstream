@@ -6073,31 +6073,9 @@ pub fn sanitize_catalog_secret(input: &str) -> String {
             }
         }
     }
-    for sensitive_key in &[
-        "password",
-        "secret",
-        "secret_key",
-        "access_key",
-        "token",
-        "credential",
-        "auth_token",
-    ] {
-        if let Some(pos) = out.to_lowercase().find(sensitive_key) {
-            if let Some(eq_pos) = out[pos..].find('=') {
-                let val_start = pos + eq_pos + 1;
-                let val_end = out[val_start..]
-                    .find('&')
-                    .or_else(|| out[val_start..].find(' '))
-                    .or_else(|| out[val_start..].find(';'))
-                    .map(|p| val_start + p)
-                    .unwrap_or(out.len());
-                let prefix = &out[..val_start];
-                let rest = &out[val_end..];
-                out = format!("{prefix}***{rest}");
-            }
-        }
-    }
-    out
+    rockstream_types::diagnostic::redact_secrets(&out)
+        .replace("[REDACTED_PRIVATE_KEY_MATERIAL]", "***")
+        .replace("[REDACTED]", "***")
 }
 
 fn extract_filter_target(query_lower: &str, field: &str) -> Option<String> {
@@ -6166,10 +6144,22 @@ fn redacted_source_options(options: &HashMap<String, String>) -> HashMap<String,
     options
         .iter()
         .map(|(key, value)| {
-            let key_lower = key.to_ascii_lowercase();
-            let redacted = ["credential", "secret", "password", "token"]
-                .iter()
-                .any(|needle| key_lower.contains(needle));
+            let normalized_key = key.to_ascii_lowercase().replace(['_', '-', ' '], "");
+            let redacted = [
+                "credential",
+                "secret",
+                "password",
+                "passwd",
+                "token",
+                "apikey",
+                "authorization",
+                "privatekey",
+                "keymaterial",
+            ]
+            .iter()
+            .any(|needle| normalized_key.contains(needle))
+                || matches!(normalized_key.as_str(), "key" | "keys" | "kek" | "dek")
+                || normalized_key.ends_with("key");
             (
                 key.clone(),
                 if redacted {

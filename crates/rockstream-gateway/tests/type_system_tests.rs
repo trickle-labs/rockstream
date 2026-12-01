@@ -1,3 +1,6 @@
+#[path = "common/security_policy.rs"]
+mod security_policy;
+
 use pgwire::api::Type;
 use rockstream_gateway::catalog_stubs::{
     arrow_type_to_pg_data_type, arrow_type_to_pg_oid, PG_OID_ARRAY_BOOL, PG_OID_ARRAY_FLOAT8,
@@ -362,7 +365,7 @@ async fn test_orm_conformance() {
     }
 
     // Set up gateway server
-    let catalog = CatalogStubs::new();
+    let catalog = Arc::new(CatalogStubs::new());
     catalog.add_view(CatalogView {
         name: "numeric_view".to_string(),
         sql: "SELECT * FROM numeric_view".to_string(),
@@ -401,7 +404,9 @@ async fn test_orm_conformance() {
 
     // Listen on 0.0.0.0 so that container can connect to it!
     let addr: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
-    let server = GatewayServer::with_catalog(addr, Arc::new(catalog), reader);
+    let role_catalog =
+        security_policy::role_catalog_with_authorized_builder(&catalog, "test", "test").await;
+    let server = GatewayServer::with_scram_auth(addr, catalog, reader, role_catalog);
     let (local_addr, _handle) = server.serve_background().await.unwrap();
     let port = local_addr.port();
 

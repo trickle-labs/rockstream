@@ -89,7 +89,10 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", workflow)
         self.assertNotIn("actions: write", workflow)
         self.assertIn("group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}", workflow)
-        self.assertIn("cancel-in-progress: true", workflow)
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}",
+            workflow,
+        )
         for job in ("check", "verus-verify", "benchmark"):
             self.assertIn("run: python3 scripts/ci-scope.py check", blocks[job])
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
@@ -110,7 +113,8 @@ class PolicyTests(unittest.TestCase):
                             "security-release-process", "check-tests", "gateway", "postgres-differential",
                             "formal-verify", "benchmark-suites", "docker-build"), full),
             **dict.fromkeys(("check-quality", "nexmark-regression-gate"), all_ready),
-            **dict.fromkeys(("verus-verify", "benchmark"), aggregate),
+            **dict.fromkeys(("verus-verify",), aggregate),
+            "benchmark": f"{aggregate} && needs.benchmark-suites.result != 'cancelled'",
         }
         for job, condition in expected.items():
             with self.subTest(job=job):
@@ -160,6 +164,10 @@ class PolicyTests(unittest.TestCase):
     def test_balanced_shards_benchmarks_and_clean_consumer_keep_their_gates(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}",
+            workflow,
+        )
         self.assertEqual(re.findall(r"^          - ([\w-]+)$", blocks["check-tests"], re.M), [
             "workspace", "crates", "sim-unit", "sim-integration", "oracle", "ops",
             "storage-sql", "gateway-components",
@@ -175,7 +183,12 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("fail-fast: false", blocks["benchmark-suites"])
         self.assertIn('run: bash scripts/run-benchmark-gate.sh "${{ matrix.suite }}"', blocks["benchmark-suites"])
         self.assertIn("name: Performance-regression gate (ops/storage/runtime/control)", blocks["benchmark"])
-        self.assertIn("needs: [ci-policy, benchmark-suites]\n    if: always()", blocks["benchmark"])
+        self.assertIn("needs: [ci-policy, benchmark-suites]", blocks["benchmark"])
+        self.assertIn(
+            "if: always() && needs.ci-policy.outputs.deferred != 'true' "
+            "&& needs.benchmark-suites.result != 'cancelled'",
+            blocks["benchmark"],
+        )
         self.assertIn("run: python3 scripts/ci-scope.py check-benchmarks", blocks["benchmark"])
         self.assertIn("CI_NEEDS: ${{ toJSON(needs) }}", blocks["benchmark"])
         self.assertIn("run: make qualify-verus", blocks["verus-qualify"])

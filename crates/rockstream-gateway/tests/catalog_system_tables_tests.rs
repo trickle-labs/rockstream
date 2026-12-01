@@ -288,11 +288,28 @@ async fn test_catalog_secrets_redacted() {
         node_id: "node-sec".to_string(),
         worker_id: "worker-sec".to_string(),
         role: "worker".to_string(),
-        address: "https://user:supersecretpassword@10.0.0.5:9090".to_string(),
+        address:
+            "https://user:supersecretpassword@10.0.0.5:9090?private_key=fixture-node-private-key"
+                .to_string(),
         state: "READY".to_string(),
         lease_count: 1,
         memory_budget_bytes: 1024,
         last_heartbeat_at: "2026-08-24 10:00:00+00".to_string(),
+    });
+    catalog.add_source(CatalogSourceEntry {
+        name: "source-sec".to_string(),
+        table_name: None,
+        source_type: "kafka".to_string(),
+        options: HashMap::from([
+            ("private_key".to_string(), "source-private-key".to_string()),
+            ("access_key".to_string(), "source-access-key".to_string()),
+        ]),
+        format: "json".to_string(),
+        status: "READY".to_string(),
+        live_offset: "0".to_string(),
+        live_lag: 0,
+        secret_consumer: None,
+        secret_namespace: None,
     });
 
     catalog.record_checkpoint(CatalogCheckpointEntry {
@@ -300,7 +317,7 @@ async fn test_catalog_secrets_redacted() {
         committed_at: "2026-08-24 10:35:00+00".to_string(),
         epoch_number: 60,
         frontier: "[60]".to_string(),
-        storage_path: "s3://access_key=AKIA123&secret_key=SECRET999@bucket/chk".to_string(),
+        storage_path: "s3://access_key=AKIA123&secret_key=SECRET999@bucket/chk?private_key=fixture-storage-private-key".to_string(),
         duration_ms: 50,
     });
 
@@ -313,20 +330,34 @@ async fn test_catalog_secrets_redacted() {
     )
     .await;
     assert_eq!(node_rows.len(), 1);
-    assert!(!node_rows[0][0]
-        .as_ref()
-        .unwrap()
-        .contains("supersecretpassword"));
-    assert!(node_rows[0][0].as_ref().unwrap().contains("***"));
+    assert_eq!(
+        node_rows[0][0].as_deref(),
+        Some("https://user:***@10.0.0.5:9090?private_key=***")
+    );
 
     let chk_rows = simple_rows(
         &client,
         "SELECT storage_path FROM rockstream_catalog.checkpoints WHERE checkpoint_id = 2002;",
     )
     .await;
-    assert_eq!(chk_rows.len(), 1);
-    assert!(!chk_rows[0][0].as_ref().unwrap().contains("SECRET999"));
-    assert!(chk_rows[0][0].as_ref().unwrap().contains("***"));
+    assert_eq!(
+        chk_rows,
+        vec![vec![Some(
+            "s3://***@bucket/chk?private_key=***".to_string()
+        )]]
+    );
+
+    let source_rows = simple_rows(&client, "SHOW SOURCE STATUS FOR source-sec;").await;
+    assert_eq!(source_rows.len(), 1);
+    let source_options: serde_json::Value =
+        serde_json::from_str(source_rows[0][10].as_deref().unwrap()).unwrap();
+    assert_eq!(
+        source_options,
+        serde_json::json!({
+            "access_key": "<redacted>",
+            "private_key": "<redacted>",
+        })
+    );
 }
 
 #[tokio::test]

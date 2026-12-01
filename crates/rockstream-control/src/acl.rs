@@ -1,8 +1,6 @@
-//! ACL store for RBAC enforcement in v0.26.
+//! Legacy in-memory ACL store for compatibility paths.
 //!
-//! Persists ACL entries under catalog/acl/<namespace>/<principal>.
-//! Invariant: entries are deleted via point-delete only — no range deletion.
-//! Cache: up to MAX_ACL_CACHE_ENTRIES with 60s TTL; fill metric: acl_cache_size.
+//! This type does not load or persist ACL grants in the catalog.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

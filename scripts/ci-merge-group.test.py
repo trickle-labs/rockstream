@@ -39,14 +39,16 @@ class MergeGroupTests(unittest.TestCase):
         self.payload = {"action": "checks_requested", "repository": {"full_name": group.REPO},
                         "merge_group": {"base_sha": self.base, "head_sha": self.head,
                                         "base_ref": "refs/heads/main", "head_ref": self.ref}}
-        self.env = {**os.environ, "GITHUB_EVENT_NAME": "merge_group", "GITHUB_REPOSITORY": group.REPO,
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")},
+                    "GITHUB_EVENT_NAME": "merge_group", "GITHUB_REPOSITORY": group.REPO,
                     "GITHUB_EVENT_PATH": str(self.event), "GITHUB_REF": self.ref, "GITHUB_SHA": self.head,
                     "GITHUB_OUTPUT": str(self.output)}
         self.save_event()
 
     def git(self, *args):
         return subprocess.run(["git", "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid",
-                               "-c", "commit.gpgsign=false", *args], cwd=self.repo, check=True,
+                               "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                               *args], cwd=self.repo, check=True,
                               capture_output=True, text=True).stdout.strip()
 
     def write(self, path, value):
@@ -213,6 +215,43 @@ class MergeGroupTests(unittest.TestCase):
                 with self.subTest(command=command, mutation=mutation):
                     self.assertEqual(proc.returncode, 1)
                     self.assertEqual(proc.stdout, "")
+
+    def test_shallow_aggregate_validates_without_base_object(self):
+        needs = self.needs()
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "--quiet", "--depth=1", self.repo.as_uri(), str(shallow)],
+                       check=True, capture_output=True, text=True)
+        with contextlib.chdir(shallow):
+            self.assertEqual(group.git("rev-parse", "--is-shallow-repository").decode().strip(), "true")
+            with self.assertRaises(subprocess.CalledProcessError):
+                group.git("cat-file", "-e", self.base + "^{commit}")
+            group.check_admission(self.env, needs)
+            with self.assertRaises(subprocess.CalledProcessError):
+                group.snapshot(self.env)
+        check = {**needs, "verus-qualify": {"result": "success"}}
+        proc = subprocess.run([sys.executable, "-B", str(SCRIPTS / "ci-scope.py"), "check-verus"],
+                              cwd=shallow, env={**self.env, "CI_NEEDS": json.dumps(check)},
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        del check["verus-qualify"]
+        proc = subprocess.run([sys.executable, "-B", str(SCRIPTS / "ci-scope.py"), "check-verus"],
+                              cwd=shallow, env={**self.env, "CI_NEEDS": json.dumps(check)},
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("CI dependency set differs from the required jobs", proc.stderr)
+
+    def test_empty_net_diff_still_requires_full_qualification(self):
+        self.git("checkout", self.base, "--", ".")
+        self.commit("restore base tree")
+        self.advance_event()
+        self.assertEqual(self.snapshot()["paths"], [])
+        self.assertEqual(self.git("rev-parse", "HEAD^{tree}"), self.git("rev-parse", self.base + "^{tree}"))
+        proc = self.run_script("ci-selection.py")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        selection = json.loads((self.repo / "target/ci-selection.json").read_text())
+        self.assertEqual((selection["scope"], selection["expensive"], selection["deferred"], selection["paths"]),
+                         ("full", True, False, []))
 
     def test_path_coupling_uses_entire_candidate_and_fails_closed(self):
         proc = self.run_script("check-path-coupling.sh")
