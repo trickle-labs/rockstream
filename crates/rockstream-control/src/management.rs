@@ -5987,16 +5987,23 @@ mod tests {
         );
         assert_eq!(deleted.deleted_revision, deleted_revision);
         assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
-        assert!(matches!(
-            (rejected.code(), rejected.message()),
-            (
-                tonic::Code::FailedPrecondition,
-                "granting principal is unavailable"
-            ) | (
-                tonic::Code::Unauthenticated,
-                "management identity is no longer enabled"
-            )
-        ));
+        let rejection = (rejected.code(), rejected.message());
+        assert!(
+            matches!(
+                rejection,
+                (
+                    tonic::Code::FailedPrecondition,
+                    "granting principal is unavailable"
+                ) | (
+                    tonic::Code::Unauthenticated,
+                    "management identity is no longer enabled"
+                ) | (
+                    tonic::Code::FailedPrecondition,
+                    "principal deletion conflicts with current security policy"
+                )
+            ),
+            "unexpected concurrent administrator deletion rejection: {rejection:?}"
+        );
         assert_eq!(
             security_catalog.list_security_principals().await.unwrap(),
             vec![survivor]

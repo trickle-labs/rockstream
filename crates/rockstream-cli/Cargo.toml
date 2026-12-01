@@ -63,6 +63,7 @@ rdkafka.workspace = true
 tokio = { workspace = true }
 async-trait = { workspace = true }
 ring.workspace = true
+base64.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

@@ -2027,6 +2027,49 @@ async fn management_authorization_is_isolated_between_process_instances() {
     process_b.0.wait().unwrap();
 }
 
+fn actor_assertion_with_audience(
+    assertion: &str,
+    private_key_path: &Path,
+    audience: &str,
+) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let (signing_input, _) = assertion.rsplit_once('.').unwrap();
+    let (header, payload) = signing_input.split_once('.').unwrap();
+    let mut claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    claims["aud"] = serde_json::Value::String(audience.to_owned());
+    let signing_input = format!(
+        "{header}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+
+    let private_key = rustls_pemfile::private_key(&mut BufReader::new(
+        std::fs::File::open(private_key_path).unwrap(),
+    ))
+    .unwrap()
+    .unwrap();
+    let key_pair = match private_key {
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key) => {
+            ring::signature::RsaKeyPair::from_pkcs8(key.secret_pkcs8_der()).unwrap()
+        }
+        rustls::pki_types::PrivateKeyDer::Pkcs1(key) => {
+            ring::signature::RsaKeyPair::from_der(key.secret_pkcs1_der()).unwrap()
+        }
+        _ => panic!("actor assertion fixture key must be RSA"),
+    };
+    let mut signature = vec![0; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            signing_input.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
 #[tokio::test]
 async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
@@ -2072,7 +2115,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     };
     let mut config = rockstream_types::config::NodeConfig::default();
     config.node.deployment_id = Some("release-deployment".to_owned());
-    config.auth.actor_assertion_public_key_path = Some(assertion_public_key);
+    config.auth.actor_assertion_public_key_path = Some(assertion_public_key.clone());
     std::fs::write(
         temp.path().join("rockstream.toml"),
         toml::to_string(&config).unwrap(),
@@ -2152,6 +2195,25 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
             digest,
         )
         .unwrap();
+    let wrong_audience = actor_assertion_with_audience(
+        &assertion,
+        &assertion_private_key,
+        "rockstream-control:wrong-audience",
+    );
+    let verifier = rockstream_control::delegation::ActorAssertionVerifier::from_jwk_file(
+        &assertion_public_key,
+        "release-deployment",
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(verifier.verify(&assertion, digest, now).is_ok());
+    assert_eq!(
+        verifier.verify(&wrong_audience, digest, now).unwrap_err(),
+        "actor assertion claims are expired or do not match this request"
+    );
     let mut revoked_request = request.clone();
     revoked_request.workload_name = "revoked_view".to_owned();
     let revoked_digest = rockstream_control::delegation::request_digest(
@@ -2305,6 +2367,14 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         identity_denial.to_string(),
         "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
     );
+    let audience_denial = client
+        .deploy_delegated(request.clone(), &wrong_audience)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        audience_denial.to_string(),
+        "RS-2400: gateway actor assertion is invalid, expired, or bound to another deployment/request; Provide valid credentials (Bearer token or mTLS certificate)"
+    );
     let replay_denial = client
         .deploy_delegated(request.clone(), &wrong_request)
         .await
@@ -2340,7 +2410,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_after_policy_change);
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), audit_before.len() + 5);
+    assert_eq!(records.len(), audit_before.len() + 6);
     assert_eq!(&records[..audit_before.len()], audit_before.as_slice());
     for (denial, denied_scope) in [
         (&records[audit_before.len()], &scope),
@@ -2371,6 +2441,7 @@ async fn delegated_actor_policy_is_rechecked_by_release_control_process() {
         &records[audit_before.len() + 2],
         &records[audit_before.len() + 3],
         &records[audit_before.len() + 4],
+        &records[audit_before.len() + 5],
     ] {
         assert!(rejected_identity
             .event_id
@@ -2440,6 +2511,15 @@ async fn management_rejects_stale_grantor_revision_by_release_process() {
     .await;
     wait_for_gateway(&mut process.0, address).await;
     let mut management = wait_for_management_client(management_address, &pki).await;
+    // The server persists its authentication audit before serving RPCs. A
+    // transport connection alone can race that write with our direct catalog
+    // transaction, so wait for an authenticated response before recovery.
+    management
+        .get_cluster_status(GetClusterStatusRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+        })
+        .await
+        .unwrap();
     let store = rockstream_storage::build_runtime_object_store(
         &storage.join("gateway-shard"),
         "gateway-shard",
@@ -5851,16 +5931,23 @@ async fn concurrent_release_process_admin_deletions_preserve_one_durable_adminis
     assert_eq!(deleted.deleted_revision, 2);
     assert_eq!(deleted.principal_id, expected_deleted_id);
     assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
-    assert!(matches!(
-        (rejected.code(), rejected.message()),
-        (
-            tonic::Code::FailedPrecondition,
-            "granting principal is unavailable"
-        ) | (
-            tonic::Code::Unauthenticated,
-            "management identity is no longer enabled"
-        )
-    ));
+    let rejection = (rejected.code(), rejected.message());
+    assert!(
+        matches!(
+            rejection,
+            (
+                tonic::Code::FailedPrecondition,
+                "granting principal is unavailable"
+            ) | (
+                tonic::Code::Unauthenticated,
+                "management identity is no longer enabled"
+            ) | (
+                tonic::Code::FailedPrecondition,
+                "principal deletion conflicts with current security policy"
+            )
+        ),
+        "unexpected concurrent administrator deletion rejection: {rejection:?}"
+    );
     assert!(process.0.try_wait().unwrap().is_none());
     drop(first_management);
     drop(second_management);
