@@ -14,23 +14,23 @@ use rockstream_types::ids::WorkerId;
 #[tokio::test]
 async fn test_distributed_tpch_connections_bounded() {
     // Spin up gRPC servers for Worker 1 and Worker 2
-    let addr1 = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    };
-    let addr2 = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
 
     let registry1 = ExchangeRegistry::new();
     let server1 = ShuffleServer::new(registry1.clone());
 
     let (tx_close1, rx_close1) = tokio::sync::oneshot::channel::<()>();
     let server_handle1 = tokio::spawn(async move {
+        let incoming = futures::stream::try_unfold(listener1, |listener| async move {
+            let (stream, _) = listener.accept().await?;
+            Ok::<_, std::io::Error>(Some((stream, listener)))
+        });
         let _ = tonic::transport::Server::builder()
             .add_service(rockstream_runtime::exchange::proto::shuffle_service_server::ShuffleServiceServer::new(server1))
-            .serve_with_shutdown(addr1, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = rx_close1.await;
             })
             .await;
@@ -41,16 +41,17 @@ async fn test_distributed_tpch_connections_bounded() {
 
     let (tx_close2, rx_close2) = tokio::sync::oneshot::channel::<()>();
     let server_handle2 = tokio::spawn(async move {
+        let incoming = futures::stream::try_unfold(listener2, |listener| async move {
+            let (stream, _) = listener.accept().await?;
+            Ok::<_, std::io::Error>(Some((stream, listener)))
+        });
         let _ = tonic::transport::Server::builder()
             .add_service(rockstream_runtime::exchange::proto::shuffle_service_server::ShuffleServiceServer::new(server2))
-            .serve_with_shutdown(addr2, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = rx_close2.await;
             })
             .await;
     });
-
-    // Give servers a moment to start listening
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // Set up peer address mapping
     let peers = Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
@@ -92,13 +93,22 @@ async fn test_distributed_tpch_connections_bounded() {
         };
 
         // Send to Worker 2
-        multiplexer.send_frame(WorkerId(2), frame).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            multiplexer.send_frame(WorkerId(2), frame),
+        )
+        .await
+        .expect("sending shuffle frame timed out")
+        .unwrap();
     }
 
     // Assert that Worker 2 receives all 16 frames
     for target_shard in 0..16u32 {
         let rx = &mut receivers[target_shard as usize];
-        let received = rx.recv().await.unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("receiving shuffle frame timed out")
+            .unwrap();
         assert_eq!(received.num_rows(), 1);
     }
 
