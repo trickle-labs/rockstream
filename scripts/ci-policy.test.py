@@ -145,6 +145,10 @@ class PolicyTests(unittest.TestCase):
     def test_balanced_shards_benchmarks_and_clean_consumer_keep_their_gates(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}",
+            workflow,
+        )
         self.assertEqual(re.findall(r"^          - ([\w-]+)$", blocks["check-tests"], re.M), [
             "workspace", "crates", "sim-unit", "sim-integration", "oracle", "ops",
             "storage-sql", "gateway-components",
