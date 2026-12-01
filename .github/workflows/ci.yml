@@ -774,7 +774,7 @@ jobs:
   benchmark:
     name: Performance-regression gate (ops/storage/runtime/control)
     needs: [ci-policy, benchmark-suites]
-    if: always() && needs.ci-policy.outputs.deferred != 'true'
+    if: always() && needs.ci-policy.outputs.deferred != 'true' && needs.benchmark-suites.result != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
