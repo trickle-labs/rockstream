@@ -13744,6 +13744,14 @@ impl GatewayHandler {
                                     }
                                 }
                             }
+                            // The consumed envelope did its job (recognising this exact
+                            // retry); left set, the next commit on this connection would be
+                            // misread as another replay and silently discarded.
+                            // See RS write.idempotency_key_stuck.
+                            if let Some(mut session) = self.sessions.get_mut(conn_id) {
+                                session.idempotency_key = None;
+                                session.source_epoch_envelope = None;
+                            }
                         }
                         return Ok(vec![promote_response(Response::TransactionEnd(Tag::new(
                             "COMMIT",
@@ -13915,6 +13923,17 @@ impl GatewayHandler {
                 return Err(PgWireError::ApiError(Box::new(
                     crate::error::GatewayError::Storage(error),
                 )));
+            }
+            // The explicit idempotency envelope is now durably recorded against this
+            // epoch. Clear it so the next commit on this connection mints its own
+            // fresh key instead of matching this one and being discarded as a
+            // duplicate. Left set on error paths so a commit that failed to persist
+            // can still be retried with the same client-supplied key.
+            if check_idempotency {
+                if let Some(mut session) = conn_id.and_then(|id| self.sessions.get_mut(id)) {
+                    session.idempotency_key = None;
+                    session.source_epoch_envelope = None;
+                }
             }
             for view in &views {
                 if let Some(compiled) = self.compiled_views.get(view) {
