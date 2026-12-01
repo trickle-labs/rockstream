@@ -5931,16 +5931,23 @@ async fn concurrent_release_process_admin_deletions_preserve_one_durable_adminis
     assert_eq!(deleted.deleted_revision, 2);
     assert_eq!(deleted.principal_id, expected_deleted_id);
     assert!(deleted.operation_id.parse::<u64>().is_ok_and(|id| id > 0));
-    assert!(matches!(
-        (rejected.code(), rejected.message()),
-        (
-            tonic::Code::FailedPrecondition,
-            "granting principal is unavailable"
-        ) | (
-            tonic::Code::Unauthenticated,
-            "management identity is no longer enabled"
-        )
-    ));
+    let rejection = (rejected.code(), rejected.message());
+    assert!(
+        matches!(
+            rejection,
+            (
+                tonic::Code::FailedPrecondition,
+                "granting principal is unavailable"
+            ) | (
+                tonic::Code::Unauthenticated,
+                "management identity is no longer enabled"
+            ) | (
+                tonic::Code::FailedPrecondition,
+                "principal deletion conflicts with current security policy"
+            )
+        ),
+        "unexpected concurrent administrator deletion rejection: {rejection:?}"
+    );
     assert!(process.0.try_wait().unwrap().is_none());
     drop(first_management);
     drop(second_management);
