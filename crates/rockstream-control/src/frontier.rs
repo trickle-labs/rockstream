@@ -1906,6 +1906,54 @@ mod scoped_frontier_tests {
     }
 
     #[test]
+    fn fizzbee_m8_scope_meet_progress_matches_model() {
+        const MAX_EPOCH: Epoch = 2;
+
+        let registry = ScopedFrontiers::new([
+            membership("healthy", 1, &[1, 2]),
+            membership("stalled", 1, &[3, 4]),
+        ])
+        .unwrap();
+        let generation = FrontierGeneration(1);
+        for (scope, shard) in [
+            ("healthy", 1),
+            ("healthy", 2),
+            ("stalled", 3),
+            ("stalled", 4),
+        ] {
+            registry.ingest_report(report(scope, 1, shard, 0)).unwrap();
+        }
+
+        for epoch in 1..=MAX_EPOCH {
+            let observed = registry
+                .ingest_report(report("healthy", 1, 1, epoch))
+                .unwrap();
+            assert!(
+                observed.epoch == Some(epoch - 1),
+                "M8-S1: a fast member must not publish past the active-member meet"
+            );
+            registry
+                .ingest_report(report("healthy", 1, 2, epoch))
+                .unwrap();
+        }
+
+        let healthy = registry
+            .status("healthy", generation)
+            .unwrap()
+            .observation
+            .epoch;
+        let stalled = registry
+            .status("stalled", generation)
+            .unwrap()
+            .observation
+            .epoch;
+        assert!(
+            healthy == Some(MAX_EPOCH) && stalled == Some(0),
+            "M8-L1/COV-M8: healthy reaches MAX_EPOCH while the stalled scope remains zero"
+        );
+    }
+
+    #[test]
     fn wrong_scope_generation_incarnation_and_version_cannot_advance_progress() {
         let registry =
             ScopedFrontiers::new([membership("a", 2, &[1]), membership("b", 2, &[2])]).unwrap();
