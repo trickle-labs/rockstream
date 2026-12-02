@@ -301,8 +301,16 @@ async fn test_catalog_secrets_redacted() {
         table_name: None,
         source_type: "kafka".to_string(),
         options: HashMap::from([
+            (
+                "bootstrap_servers".to_string(),
+                "kafka://source-user:supersecretpassword@broker:9092".to_string(),
+            ),
             ("private_key".to_string(), "source-private-key".to_string()),
             ("access_key".to_string(), "source-access-key".to_string()),
+            (
+                "topic".to_string(),
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl".to_string(),
+            ),
         ]),
         format: "json".to_string(),
         status: "READY".to_string(),
@@ -355,7 +363,9 @@ async fn test_catalog_secrets_redacted() {
         source_options,
         serde_json::json!({
             "access_key": "<redacted>",
+            "bootstrap_servers": "kafka://source-user:***@broker:9092",
             "private_key": "<redacted>",
+            "topic": "***",
         })
     );
 }
