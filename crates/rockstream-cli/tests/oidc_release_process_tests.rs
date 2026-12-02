@@ -1207,6 +1207,34 @@ async fn start_control_process_with_operator(
         provision_first_admin,
         seed_worker_secret,
         None,
+        None,
+    )
+    .await
+}
+
+async fn start_control_process_with_reserved_ports(
+    working_dir: &Path,
+    storage: &Path,
+    address: std::net::SocketAddr,
+    management_address: std::net::SocketAddr,
+    pki: &rockstream_test_support::pki::TestPki,
+    minio: Option<(u16, &str)>,
+    support_operator: bool,
+    reserved_ports: (tokio::net::TcpListener, tokio::net::TcpListener),
+) -> RunningGateway {
+    start_control_process_with_operator_and_crash_after(
+        working_dir,
+        storage,
+        address,
+        management_address,
+        pki,
+        minio,
+        support_operator,
+        None,
+        true,
+        false,
+        None,
+        Some(reserved_ports),
     )
     .await
 }
@@ -1240,6 +1268,7 @@ async fn start_control_process_with_operator_and_crash_after(
     provision_first_admin: bool,
     seed_worker_secret: bool,
     crash_after: Option<&str>,
+    reserved_ports: Option<(tokio::net::TcpListener, tokio::net::TcpListener)>,
 ) -> RunningGateway {
     let fingerprint = certificate_sha256(&pki.cli_cert_path);
     let principal = if support_operator {
@@ -1370,6 +1399,8 @@ async fn start_control_process_with_operator_and_crash_after(
     if let Some(boundary) = crash_after {
         command.env("ROCKSTREAM_TEST_SUPPORT_ARTIFACT_CRASH_AFTER", boundary);
     }
+    // Keep each selected port reserved through setup, then release it for the child bind.
+    drop(reserved_ports);
     let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -11926,6 +11957,7 @@ async fn support_artifact_reconciles_durable_boundaries_after_process_exit() {
             true,
             false,
             Some(*boundary),
+            None,
         )
         .await;
         wait_for_gateway(&mut crashed.0, control_address).await;
@@ -12184,6 +12216,7 @@ async fn support_artifact_reconciles_durable_boundaries_after_process_exit() {
         true,
         true,
         Some("cleanup-after-delete"),
+        None,
     )
     .await;
     let exit_status = tokio::time::timeout(Duration::from_secs(10), async {
@@ -12302,12 +12335,16 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         .expect("MinIO is required for multi-process support-artifact contention");
     let temp = tempfile::tempdir().unwrap();
     let pki = rockstream_test_support::pki::TestPki::generate();
-    let control_a = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let management_a = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let control_b = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let management_b = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let control_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_a = control_a_listener.local_addr().unwrap();
+    let management_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management_a = management_a_listener.local_addr().unwrap();
+    let control_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_b = control_b_listener.local_addr().unwrap();
+    let management_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management_b = management_b_listener.local_addr().unwrap();
     let minio = Some((minio_port, bucket));
-    let mut process_a = start_control_process(
+    let mut process_a = start_control_process_with_reserved_ports(
         temp.path(),
         &temp.path().join("control-a"),
         control_a,
@@ -12315,10 +12352,11 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         &pki,
         minio,
         true,
+        (control_a_listener, management_a_listener),
     )
     .await;
     wait_for_gateway(&mut process_a.0, control_a).await;
-    let mut process_b = start_control_process(
+    let mut process_b = start_control_process_with_reserved_ports(
         temp.path(),
         &temp.path().join("control-b"),
         control_b,
@@ -12326,6 +12364,7 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         &pki,
         minio,
         true,
+        (control_b_listener, management_b_listener),
     )
     .await;
     wait_for_gateway(&mut process_b.0, control_b).await;
