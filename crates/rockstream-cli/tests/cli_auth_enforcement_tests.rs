@@ -181,6 +181,51 @@ async fn configured_mtls_auth_mode_fails_closed_without_gateway_tls() {
     );
 }
 
+#[test]
+fn release_cli_rejects_mtls_without_client_ca_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.gateway_key_path);
+    let config_path = tmp.path().join("node.toml");
+    let storage = tmp.path().join("storage");
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "not-an-address",
+            "--auth",
+            "mtls",
+        ])
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let detail = "mTLS requires gateway TLS certificate, key, and client CA paths";
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={detail}) (correlation_id=<correlation_id> context=detail={detail}) next_steps: Check configuration file and CLI flags.\n  next steps: Configure gateway.tls.cert_path, key_path, and ca_cert_path.\n"
+        )
+    );
+    assert!(
+        !storage.exists(),
+        "missing client CA created gateway storage"
+    );
+}
+
 #[tokio::test]
 async fn configured_mtls_auth_mode_rejects_a_mismatched_key_before_listening() {
     let tmp = tempfile::tempdir().unwrap();
