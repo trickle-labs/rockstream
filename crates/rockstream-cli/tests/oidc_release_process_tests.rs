@@ -1219,7 +1219,6 @@ async fn start_control_process_with_reserved_ports(
     management_address: std::net::SocketAddr,
     pki: &rockstream_test_support::pki::TestPki,
     minio: Option<(u16, &str)>,
-    support_operator: bool,
     reserved_ports: (tokio::net::TcpListener, tokio::net::TcpListener),
 ) -> RunningGateway {
     start_control_process_with_operator_and_crash_after(
@@ -1229,7 +1228,7 @@ async fn start_control_process_with_reserved_ports(
         management_address,
         pki,
         minio,
-        support_operator,
+        true,
         None,
         true,
         false,
@@ -12351,7 +12350,6 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         management_a,
         &pki,
         minio,
-        true,
         (control_a_listener, management_a_listener),
     )
     .await;
@@ -12363,7 +12361,6 @@ async fn concurrent_processes_reconcile_same_support_artifact_request() {
         management_b,
         &pki,
         minio,
-        true,
         (control_b_listener, management_b_listener),
     )
     .await;
