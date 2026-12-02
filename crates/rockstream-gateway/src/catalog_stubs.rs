@@ -2481,7 +2481,7 @@ impl CatalogStubs {
                 vec![
                     Some(sink.name),
                     Some(sink.format),
-                    Some(sink.path),
+                    Some(sanitize_catalog_secret(&sink.path)),
                     Some(sink.catalog),
                     Some(sink.state.clone()),
                     (sink.state == "REMOVED").then(|| REMOVED_CONNECTOR_REMEDIATION.to_string()),
