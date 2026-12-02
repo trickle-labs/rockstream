@@ -338,6 +338,18 @@ async fn test_catalog_secrets_redacted() {
         state: "OK".to_string(),
     }));
 
+    assert!(catalog.update_source_runtime_detail(
+        "source-sec",
+        None,
+        None,
+        "0".to_string(),
+        0,
+        None,
+        Some(
+            "failed to connect https://source-user:fixture-blocked-secret@broker:9092".to_string(),
+        ),
+    ));
+
     catalog.record_checkpoint(CatalogCheckpointEntry {
         checkpoint_id: 2002,
         committed_at: "2026-08-24 10:35:00+00".to_string(),
@@ -375,6 +387,10 @@ async fn test_catalog_secrets_redacted() {
 
     let source_rows = simple_rows(&client, "SHOW SOURCE STATUS FOR source-sec;").await;
     assert_eq!(source_rows.len(), 1);
+    assert_eq!(
+        source_rows[0][9].as_deref(),
+        Some("failed to connect https://source-user:***@broker:9092")
+    );
     let source_options: serde_json::Value =
         serde_json::from_str(source_rows[0][10].as_deref().unwrap()).unwrap();
     assert_eq!(

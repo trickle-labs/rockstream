@@ -2523,7 +2523,9 @@ impl CatalogStubs {
                     runtime.owner,
                     Some(runtime.committed_checkpoint.to_string()),
                     Some(runtime.buffer_fill.to_string()),
-                    runtime.blocked_reason,
+                    runtime
+                        .blocked_reason
+                        .map(|reason| sanitize_catalog_secret(&reason)),
                     Some(opts_json),
                     runtime.source_identity_hash,
                     s.options.get("slot").cloned(),
