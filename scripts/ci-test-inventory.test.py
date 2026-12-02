@@ -163,6 +163,17 @@ class GateSelfTests(unittest.TestCase):
         self.assertTrue(any("unexpected in-test skip" in e for e in errors))
         self.assertEqual(passed, 0)
 
+    def test_failed_event_keeps_failure_output_with_skip_marker(self):
+        cid = gate.case_id(**self.target, case="must_run")
+        output = "SKIP start_minio: cannot start container\nstartup assertion failed"
+        events = [{"type": "test", "name": "must_run", "event": "failed", "stdout": output}]
+        tests, errors, passed = gate.observed_results(self.target, ["must_run"], events, {})
+        self.assertEqual((tests, errors, passed), (
+            [{"id": cid, "outcome": "failed", "reason": output}],
+            [f"failed mandatory case: {cid}"],
+            0,
+        ))
+
     def test_ignored_declared_limitation_does_not_count(self):
         cid = gate.case_id("rockstream-sim", "test", "chaos_tests", "old_case")
         events = [{"type": "test", "name": "old_case", "event": "ignored"},

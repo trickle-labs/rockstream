@@ -202,12 +202,12 @@ def observed_results(
             else:
                 item.update(outcome="unexpected_skip", reason="mandatory test is #[ignore]")
                 errors.append(f"ignored mandatory case: {cid}")
-        elif SKIP_LINE.search(event.get("stdout") or ""):
-            item.update(outcome="unexpected_skip", reason="test body printed a SKIP marker despite libtest success")
-            errors.append(f"unexpected in-test skip: {cid}")
         elif event["event"] == "failed":
             item.update(outcome="failed", reason=(event.get("stdout") or "test failed")[-20000:])
             errors.append(f"failed mandatory case: {cid}")
+        elif SKIP_LINE.search(event.get("stdout") or ""):
+            item.update(outcome="unexpected_skip", reason="test body printed a SKIP marker despite libtest success")
+            errors.append(f"unexpected in-test skip: {cid}")
         else:
             item["outcome"] = "passed"
             mandatory_passed += 1
