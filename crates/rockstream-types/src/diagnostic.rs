@@ -1,6 +1,8 @@
 //! Bounded runtime diagnostics shared by every public renderer.
 
 use crate::error_code::{ErrorCode, ErrorDescriptor};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -334,6 +336,9 @@ fn redact_secrets_text(input: &str) -> String {
     if input.contains("-----BEGIN") || contains_encoded_private_key(input) {
         return "[REDACTED_PRIVATE_KEY_MATERIAL]".to_string();
     }
+    if contains_compact_jwt(input) {
+        return "[REDACTED]".to_string();
+    }
     let mut output = input.to_string();
     for key in [
         "password",
@@ -372,6 +377,49 @@ fn redact_secrets_text(input: &str) -> String {
     output
 }
 
+fn contains_compact_jwt(input: &str) -> bool {
+    input
+        .split(|character: char| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '_' | '-' | '.')
+        })
+        .any(|candidate| {
+            compact_jwt(candidate) || candidate.strip_suffix('.').is_some_and(compact_jwt)
+        })
+}
+
+fn compact_jwt(candidate: &str) -> bool {
+    let mut segments = candidate.split('.');
+    let (Some(header), Some(payload), Some(signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    if header.is_empty() || payload.is_empty() {
+        return false;
+    }
+    let (Ok(header), Ok(payload)) = (
+        URL_SAFE_NO_PAD.decode(header),
+        URL_SAFE_NO_PAD.decode(payload),
+    ) else {
+        return false;
+    };
+    let (Ok(header), Ok(payload)) = (
+        serde_json::from_slice::<serde_json::Value>(&header),
+        serde_json::from_slice::<serde_json::Value>(&payload),
+    ) else {
+        return false;
+    };
+    header
+        .get("alg")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+        && payload.is_object()
+        && (signature.is_empty() || URL_SAFE_NO_PAD.decode(signature).is_ok())
+}
+
 fn contains_encoded_private_key(input: &str) -> bool {
     input
         .split(|character: char| {
@@ -401,7 +449,10 @@ fn contains_encoded_private_key(input: &str) -> bool {
 }
 
 fn count_redaction_markers(input: &str, redacted: &str) -> usize {
-    if input.contains("-----BEGIN") || contains_encoded_private_key(input) {
+    if input.contains("-----BEGIN")
+        || contains_encoded_private_key(input)
+        || contains_compact_jwt(input)
+    {
         1
     } else {
         redacted
@@ -648,7 +699,6 @@ mod tests {
     use super::*;
     use crate::error_code::{RS_2004, RS_2018};
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use base64::Engine as _;
 
     fn correlation_id() -> Uuid {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
@@ -722,6 +772,16 @@ mod tests {
             redact_secrets(&format!("upstream diagnostic: {encoded_private_key}")),
             "[REDACTED_PRIVATE_KEY_MATERIAL]"
         );
+        let unlabelled_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl";
+        assert_eq!(
+            redact_secrets(&format!("upstream diagnostic: {unlabelled_jwt}")),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets_with_count(&format!("upstream diagnostic: {unlabelled_jwt}")),
+            ("[REDACTED]".to_string(), 1)
+        );
+        assert_eq!(redact_secrets("version 1.2.3"), "version 1.2.3");
         assert_eq!(
             redact_secrets_with_count(
                 r#"{"token":"fixture-token","password": "fixture password"}"#
