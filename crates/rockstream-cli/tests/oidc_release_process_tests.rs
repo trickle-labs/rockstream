@@ -95,6 +95,9 @@ mod management_auth;
 
 use management_auth::try_management_client;
 
+// Signed by the actor-assertion fixture key published by serve_jwks as nbf-rsa.
+const BOB_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im5iZi1yc2EiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImJvYiIsImV4cCI6NDEwMjQ0NDgwMH0.SdJ7rmxuQe_pIto-CbV7VTB0YXiQDAMf0EXdUvBWdLwWdQp_8BCj9ZQwjCNVF1G7ymh7JBiOrzu7GwImTXKXH_slIucR17PUDk0H1ZOLHwxyW6jbySuwQsbmELlf3nlDYtmzTfxc5sw2AFom-yPOTdOYWMHYoxHC6qw0tmYfsHmqQtA0asKi04JhsXea6xAi9vQJoN0SOQ-AQO9ux7vejHWzucv6BTGHafvLGPrDTgpMey485r-_SMgNrWCLk6c42vU1jl47VNhHCRcXRlKRZ1z_tTu4GM3mJtGwE5wRIzyp96QOkY4Y_2frRJ9rOGKPxTGSHhB4bYMukY8W2Ln0VA";
+
 const TEST_JWKS: &str = r#"{"keys":[{"kty":"RSA","use":"sig","kid":"test-rsa","alg":"RS256","n":"uC5TZBsRzpdMEuqLcWOwt2Lpxpgm9ndeGckqfIDXk91vhkJkwZmnI6flKMl7Q76xTKPmElATzyjc0SCthFS9Y2LFuunjfWdz1mBqrldJy90LZ3Jc65o3ZHxq4XPZCcSF7ysbFhBYC85LApxCOwn2ibtmOAA2K_5G4ZuXZkavlqXfHE8ETbWBghh7pUlOqAfx915ge_2vTs0Z1CeBShizn4ZRvPnlSCzoVt4fOHIpE_mESnJ1hYtS3zz9b_8fILwIzo2vxJAn3FMxvzb5UJIUJGfaqQVcvjXEHYwjiLncIeMSYEWgCFYdBuQTjI1YqFmNMFZSFJqZNoeOgTvrZmKx8w","e":"AQAB"}]}"#;
 const EXPIRED_JWK: &str = r#"{"kty":"RSA","use":"sig","kid":"expired-rsa","alg":"RS256","n":"1EAvcvNNqEitQgm7G-0cS1NV6X0JM4UBR1CRc7Ye3thwDkiOp-OCm_K0eooIytTX8v6LBaphymD9rUBVWEpH23XZESlf2El9nXaa7wTYmBkISXSTky90WHGB91MPVk-OY3abfGnX1hIaW-gFawjaprCCbt3pwxKkQMDgC42Qu1WvUUAHlCtgbJp_j-zflKaZDS-HXDT5kfYLptmhoEN1p6EkQxgF6BARB00SokWf-XE8cJ6OOUDMPgrFe6I6zJjtl2ndGtvNEI-EmZKaq59sRAJ45C9nBz8MdQtkOGs5Bp_QF2KIddGmQ3HvykYZiuDvy94yqAAREpfaxQiZJai27w","e":"AQAB"}"#;
 const VALID_TOKEN: &str = "eyJhbGciOiJSUzI1NiIsImtpZCI6InRlc3QtcnNhIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGxlIiwiYXVkIjoicm9ja3N0cmVhbSIsInN1YiI6ImFsaWNlIiwiZXhwIjo0MTAyNDQ0ODAwfQ.MS2GUK9CGRv3nRBI7cjJiTAq5Uq7_TKUbwbnghcxnl8uTaV3hC3k1GXN2knEZ3W2R7ZtVgsvG085Qizuf4u6O0jJS-txM2uqUJg4M2q59OzV0nmDKmZBwqF_w0h63Vy4aO5tFrNkY-1F9fsMQ_WVBr1_Sid4aBZrcdhn3xVCQEnm7MRfD4U_tDLEyDeBeOYegJl5WDZDIwA8vmdCteyj80aqsnndyntqgTvCzBfwLZQKKwzoKNAMubKk-4npFishD19Hvmgbp0hX-ITc7DMTrszIb18oKq3AJOuCHiZ9kNsM2mwP-DVPlbcV6jQqHHosrfXAE0O7DdcaQqUkwB5mBQ";
@@ -2967,6 +2970,24 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         scoped_grants: Vec::new(),
     };
     let control_actor = gateway_actor.clone();
+    let independent_actor = SecurityPrincipal {
+        format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+        id: PrincipalId(3),
+        display_name: "Independent release SQL actor".to_owned(),
+        enabled: true,
+        revision: 1,
+        login_methods: vec![LoginMethod::Oidc {
+            issuer: "https://issuer.example".to_owned(),
+            subject: "bob".to_owned(),
+        }],
+        preset_grants: vec![ScopedPresetGrant {
+            preset: PermissionPreset::Builder,
+            scope: PolicyScope::Namespace {
+                namespace: "public".to_owned(),
+            },
+        }],
+        scoped_grants: Vec::new(),
+    };
 
     let gateway_working_dir = temp.path().join("gateway-process");
     std::fs::create_dir_all(&gateway_working_dir).unwrap();
@@ -2985,6 +3006,59 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     wait_for_gateway(&mut seed_process.0, seed_address).await;
     seed_process.0.kill().unwrap();
     seed_process.0.wait().unwrap();
+
+    let seed_store = rockstream_storage::build_runtime_object_store(
+        &gateway_storage.join("gateway-shard"),
+        "gateway-shard",
+    )
+    .unwrap();
+    let seed_catalog = DurableCatalogStore::recover(seed_store, "gateway")
+        .await
+        .unwrap();
+    let seed_revision = seed_catalog.get_revision().await + 1;
+    let independent_policy = serde_json::to_string(&(
+        independent_actor.enabled,
+        &independent_actor.preset_grants,
+        &independent_actor.scoped_grants,
+    ))
+    .unwrap();
+    let independent_audit = SecurityAuditRecord {
+        format_version: SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "release-test-independent-actor-provision".to_owned(),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        actor: AuditIdentity::Verified("principal:1".to_owned()),
+        target: AuditField::Known("principal:3".to_owned()),
+        scope: AuditField::Known("cluster".to_owned()),
+        action: SecurityAuditClass::GrantChange,
+        outcome: SecurityAuditOutcome::Success,
+        correlation: AuditCorrelation::Unknown,
+        operation_id: AuditField::Known("3".to_owned()),
+        policy_revision: AuditField::Known(independent_actor.revision),
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::Known(format!(
+            "revision={};policy={independent_policy}",
+            independent_actor.revision
+        )),
+    };
+    seed_catalog
+        .commit_txn(
+            CatalogTxn::new(
+                seed_revision,
+                seed_revision,
+                vec![CatalogMutation::PutSecurityPrincipal {
+                    principal: independent_actor.clone(),
+                    expected_revision: None,
+                    grantor_revision: Some((PrincipalId(1), 1)),
+                    audit: independent_audit,
+                }],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
 
     let control_working_dir = temp.path().join("control-process");
     std::fs::create_dir_all(&control_working_dir).unwrap();
@@ -3083,6 +3157,10 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .unwrap();
     client
         .execute("CREATE TABLE active_subscription (id BIGINT)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("CREATE TABLE independent_subscription (id BIGINT)", &[])
         .await
         .unwrap();
     client
@@ -3815,7 +3893,9 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .dbname("test")
         .ssl_mode(tokio_postgres::config::SslMode::Require);
     let (pooled_client, pooled_connection) = pooled_config
-        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(pooled_tls))
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            pooled_tls.clone(),
+        ))
         .await
         .expect("second OIDC session should connect for the same principal");
     let pooled_connection_task = tokio::spawn(pooled_connection);
@@ -3827,6 +3907,60 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         .map(|row| row.get::<_, i64>(0))
         .collect::<Vec<_>>();
     assert_eq!(allowed_pooled_rows, Vec::<i64>::new());
+
+    let mut independent_config = tokio_postgres::Config::new();
+    independent_config
+        .host("127.0.0.1")
+        .port(gateway_address.port())
+        .user("bob")
+        .password(BOB_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (independent_client, independent_connection) = independent_config
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            pooled_tls.clone(),
+        ))
+        .await
+        .expect("the independent OIDC principal should connect");
+    let independent_connection_task = tokio::spawn(independent_connection);
+
+    let mut independent_subscription_config = tokio_postgres::Config::new();
+    independent_subscription_config
+        .host("127.0.0.1")
+        .port(gateway_address.port())
+        .user("bob")
+        .password(BOB_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (independent_subscription_client, independent_subscription_connection) =
+        independent_subscription_config
+            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(pooled_tls))
+            .await
+            .expect("the independent principal should open a second session");
+    let independent_subscription_connection_task =
+        tokio::spawn(independent_subscription_connection);
+    let mut independent_subscription = Box::pin(
+        independent_subscription_client
+            .simple_query_raw("SUBSCRIBE independent_subscription AS OF NOW WITH SNAPSHOT")
+            .await
+            .unwrap(),
+    );
+    let independent_schema =
+        tokio::time::timeout(Duration::from_secs(5), independent_subscription.next())
+            .await
+            .expect("independent subscription schema should arrive within five seconds")
+            .expect("independent subscription stream ended before its schema")
+            .unwrap();
+    let tokio_postgres::SimpleQueryMessage::RowDescription(columns) = independent_schema else {
+        panic!("expected the independent subscription row schema, received {independent_schema:?}");
+    };
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column.name())
+            .collect::<Vec<_>>(),
+        vec!["id", "mz_timestamp", "mz_diff"]
+    );
 
     let mut subscription = Box::pin(
         client
@@ -3921,6 +4055,55 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
         "revocation must preserve the second authenticated session"
     );
 
+    assert_eq!(
+        independent_client
+            .execute("INSERT INTO independent_subscription VALUES (42)", &[])
+            .await
+            .unwrap(),
+        1,
+        "revoking Alice's grants must preserve Bob's independent write"
+    );
+    let independent_change = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match independent_subscription.next().await {
+                Some(Ok(tokio_postgres::SimpleQueryMessage::Row(row))) => {
+                    break (
+                        row.get(0).map(str::to_owned),
+                        row.get(1).map(str::to_owned),
+                        row.get(2).map(str::to_owned),
+                    );
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => panic!("Bob's active subscription was interrupted: {error}"),
+                None => panic!("Bob's active subscription ended after Alice's revocation"),
+            }
+        }
+    })
+    .await
+    .expect("Bob's committed write should reach his active subscription");
+    assert_eq!(independent_change.0.as_deref(), Some("42"));
+    assert!(
+        independent_change
+            .1
+            .as_deref()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(independent_change.2.as_deref(), Some("1"));
+    assert_eq!(
+        independent_client
+            .query("SELECT id FROM independent_subscription ORDER BY id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![42_i64],
+        "Bob's committed result remains visible after Alice's revocation"
+    );
+
     let mut principal_after_subscription_revocation = scoped_actor.clone();
     principal_after_subscription_revocation.revision = 5;
     let mut principals_after_subscription_revocation = principals_after_scoped_grant.clone();
@@ -3932,11 +4115,22 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     let mut current_principals = control_catalog.list_security_principals().await.unwrap();
     current_principals.sort_by_key(|principal| principal.id);
     assert_eq!(current_principals, principals_after_subscription_revocation);
+    assert_eq!(
+        current_principals
+            .iter()
+            .find(|principal| principal.id == PrincipalId(3)),
+        Some(&independent_actor)
+    );
 
     control_catalog.refresh().await.unwrap();
     let audit_before_shutdown = control_catalog.list_security_audit_records().await.unwrap();
     drop(pooled_client);
     pooled_connection_task.abort();
+    drop(independent_subscription);
+    drop(independent_subscription_client);
+    independent_subscription_connection_task.abort();
+    drop(independent_client);
+    independent_connection_task.abort();
     drop(client);
     connection_task.abort();
     jwks_task.await.unwrap();
@@ -3972,6 +4166,13 @@ async fn delegated_gateway_sql_rechecks_control_policy_and_recovers_lost_grant_r
     let mut principals_after = recovered.list_security_principals().await.unwrap();
     principals_after.sort_by_key(|principal| principal.id);
     assert_eq!(principals_after, principals_after_subscription_revocation);
+    assert_eq!(
+        recovered
+            .get_security_principal(PrincipalId(3))
+            .await
+            .unwrap(),
+        Some(independent_actor)
+    );
     let records = recovered.list_security_audit_records().await.unwrap();
     assert_eq!(records, audit_before_shutdown);
     let data_denials = records
