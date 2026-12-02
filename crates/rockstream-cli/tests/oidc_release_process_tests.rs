@@ -481,11 +481,20 @@ async fn oidc_authentication_error(
     token: &str,
     client_tls: &rustls::ClientConfig,
 ) -> tokio_postgres::Error {
+    oidc_authentication_error_for_user(port, "alice", token, client_tls).await
+}
+
+async fn oidc_authentication_error_for_user(
+    port: u16,
+    username: &str,
+    token: &str,
+    client_tls: &rustls::ClientConfig,
+) -> tokio_postgres::Error {
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
         .port(port)
-        .user("alice")
+        .user(username)
         .password(token)
         .dbname("test")
         .ssl_mode(tokio_postgres::config::SslMode::Require);
@@ -6744,6 +6753,19 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     let shard_dir = storage.join("gateway-shard");
     let administrator = oidc_bootstrap_administrator();
     let reader = oidc_principal();
+    let disabled_reader = SecurityPrincipal {
+        format_version: SECURITY_PRINCIPAL_FORMAT_VERSION,
+        id: PrincipalId(3),
+        display_name: "Disabled OIDC data reader".to_string(),
+        enabled: false,
+        revision: 1,
+        login_methods: vec![LoginMethod::Oidc {
+            issuer: "https://issuer.example".to_string(),
+            subject: "bob".to_string(),
+        }],
+        preset_grants: reader.preset_grants.clone(),
+        scoped_grants: vec![],
+    };
     let principal_file = temp.path().join("administrator.json");
     std::fs::write(&principal_file, serde_json::to_vec(&administrator).unwrap()).unwrap();
     let run_bootstrap = || {
@@ -6839,6 +6861,53 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         )
         .await
         .unwrap();
+    let disabled_reader_policy = serde_json::to_string(&(
+        disabled_reader.enabled,
+        &disabled_reader.preset_grants,
+        &disabled_reader.scoped_grants,
+    ))
+    .unwrap();
+    let disabled_reader_audit = SecurityAuditRecord {
+        format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "oidc-disabled-reader-grant".to_string(),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        actor: AuditIdentity::Verified("principal:1".to_string()),
+        target: AuditField::Known("principal:3".to_string()),
+        scope: AuditField::Known("cluster".to_string()),
+        action: SecurityAuditClass::GrantChange,
+        outcome: SecurityAuditOutcome::Success,
+        correlation: AuditCorrelation::Unknown,
+        operation_id: AuditField::Known("3".to_string()),
+        policy_revision: AuditField::Known(1),
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::Known(format!("revision=1;policy={disabled_reader_policy}")),
+    };
+    durable
+        .commit_txn(
+            CatalogTxn::new(
+                3,
+                3,
+                vec![CatalogMutation::PutSecurityPrincipal {
+                    principal: disabled_reader.clone(),
+                    expected_revision: None,
+                    grantor_revision: Some((PrincipalId(1), 1)),
+                    audit: disabled_reader_audit,
+                }],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        durable
+            .get_security_principal(disabled_reader.id)
+            .await
+            .unwrap(),
+        Some(disabled_reader.clone())
+    );
     drop(durable);
 
     let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -6855,7 +6924,7 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jwks_addr = jwks_listener.local_addr().unwrap();
     let jwks_url = format!("http://{jwks_addr}/jwks");
-    let jwks_task = tokio::spawn(serve_jwks(jwks_listener, 4, 1));
+    let jwks_task = tokio::spawn(serve_jwks(jwks_listener, 5, 1));
 
     let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut process = start_gateway_process(
@@ -6917,6 +6986,14 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         Ok(_) => panic!("the denied table creation left a visible table"),
     };
     assert_eq!(absent_table.as_db_error().unwrap().code().code(), "42P01");
+
+    let disabled_error =
+        oidc_authentication_error_for_user(address.port(), "bob", BOB_TOKEN, &client_tls).await;
+    assert_eq!(disabled_error.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        disabled_error.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: verified OIDC identity has no enabled principal mapping. next_steps: Configure the issuer and subject in the durable security catalog"
+    );
 
     let mut expired = tokio_postgres::Config::new();
     expired
@@ -7041,6 +7118,83 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     process.0.kill().unwrap();
     process.0.wait().unwrap();
 
+    let restarted_address: std::net::SocketAddr =
+        format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut restarted_process = start_gateway_process(
+        temp.path(),
+        &storage,
+        restarted_address,
+        &cert_path,
+        &key_path,
+        "oidc",
+        None,
+        "https://issuer.example",
+        "rockstream",
+        &jwks_url,
+    );
+    wait_for_gateway(&mut restarted_process.0, restarted_address).await;
+    let disabled_after_restart =
+        oidc_authentication_error_for_user(restarted_address.port(), "bob", BOB_TOKEN, &client_tls)
+            .await;
+    assert_eq!(
+        disabled_after_restart.as_db_error().unwrap().code().code(),
+        "28000"
+    );
+    assert_eq!(
+        disabled_after_restart.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: verified OIDC identity has no enabled principal mapping. next_steps: Configure the issuer and subject in the durable security catalog"
+    );
+    let mut recovered_reader_login = tokio_postgres::Config::new();
+    recovered_reader_login
+        .host("127.0.0.1")
+        .port(restarted_address.port())
+        .user("alice")
+        .password(VALID_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (recovered_reader, recovered_connection) = recovered_reader_login
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_tls.clone(),
+        ))
+        .await
+        .expect("the durable data-reader principal should authenticate after restart");
+    let recovered_connection_task = tokio::spawn(recovered_connection);
+    let recovered_rows = recovered_reader
+        .query("SELECT 1 AS value", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_rows
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![1i64]
+    );
+    let recovered_denial = recovered_reader
+        .execute("CREATE TABLE blocked_after_restart (id BIGINT)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().code().code(),
+        "42501"
+    );
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().message(),
+        "[RS-2401] auth.permission_denied: principal 'alice' is not authorized for action 'TableCreate' on public.blocked_after_restart. next_steps: Request an authorized scoped grant, then retry."
+    );
+    let recovered_absent_table = recovered_reader
+        .query("SELECT * FROM blocked_after_restart", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_absent_table.as_db_error().unwrap().code().code(),
+        "42P01"
+    );
+    drop(recovered_reader);
+    recovered_connection_task.abort();
+    restarted_process.0.kill().unwrap();
+    restarted_process.0.wait().unwrap();
+
     let wrong_issuer_address: std::net::SocketAddr =
         format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut wrong_issuer_process = start_gateway_process(
@@ -7104,13 +7258,26 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         .await
         .unwrap();
     let records = recovered.list_security_audit_records().await.unwrap();
+    assert_eq!(records.len(), 18);
     assert_eq!(records[0].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[0].outcome, SecurityAuditOutcome::Success);
     assert_eq!(records[1].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[1].outcome, SecurityAuditOutcome::Success);
-    assert_eq!(records[2].action, SecurityAuditClass::AuthenticationSuccess);
-    assert_eq!(records[3].action, SecurityAuditClass::AuthorizationDenial);
-    assert_eq!(records[3].outcome, SecurityAuditOutcome::Denied);
+    assert_eq!(records[2].action, SecurityAuditClass::GrantChange);
+    assert_eq!(records[2].outcome, SecurityAuditOutcome::Success);
+    assert_eq!(records[3].action, SecurityAuditClass::AuthenticationSuccess);
+    assert_eq!(records[4].action, SecurityAuditClass::AuthorizationDenial);
+    assert_eq!(records[4].outcome, SecurityAuditOutcome::Denied);
+    assert_eq!(
+        records[4].actor,
+        AuditIdentity::Verified(
+            rockstream_gateway::auth::Principal::Oidc {
+                issuer: "https://issuer.example".to_string(),
+                sub: "alice".to_string(),
+            }
+            .actor()
+        )
+    );
     assert_eq!(
         records[3].actor,
         AuditIdentity::Verified(
@@ -7122,82 +7289,124 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         )
     );
     assert_eq!(
-        records[2].actor,
-        AuditIdentity::Verified(
-            rockstream_gateway::auth::Principal::Oidc {
-                issuer: "https://issuer.example".to_string(),
-                sub: "alice".to_string(),
-            }
-            .actor()
-        )
-    );
-    assert_eq!(
-        records[2].target,
+        records[3].target,
         AuditField::Known("principal:2".to_string())
     );
-    for record in &records[4..] {
-        assert_eq!(record.action, SecurityAuditClass::AuthenticationFailure);
-        assert_eq!(record.outcome, SecurityAuditOutcome::Failure);
-        assert_eq!(record.actor, AuditIdentity::Unknown);
-        assert_eq!(record.target, AuditField::Unknown);
-    }
-    let oversized_record = &records[8];
-    let mut normalized_oversized_record = oversized_record.clone();
-    normalized_oversized_record.event_id = "gateway-authn:<32 hex>".to_owned();
-    normalized_oversized_record.timestamp_ms = 0;
-    normalized_oversized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
     assert_eq!(
-        normalized_oversized_record,
-        SecurityAuditRecord {
-            format_version: SECURITY_AUDIT_FORMAT_VERSION,
-            event_id: "gateway-authn:<32 hex>".to_owned(),
-            timestamp_ms: 0,
-            actor: AuditIdentity::Unknown,
-            target: AuditField::Unknown,
-            scope: AuditField::NotApplicable,
-            action: SecurityAuditClass::AuthenticationFailure,
-            outcome: SecurityAuditOutcome::Failure,
-            correlation: AuditCorrelation::Observed("<32 hex>".to_owned()),
-            operation_id: AuditField::NotApplicable,
-            policy_revision: AuditField::Unknown,
-            before_state: AuditField::NotApplicable,
-            after_state: AuditField::NotApplicable,
-        }
+        recovered
+            .get_security_principal(disabled_reader.id)
+            .await
+            .unwrap(),
+        Some(disabled_reader)
     );
-    let normalized_authentication_failures = records[4..]
+    let disabled_identity = AuditIdentity::Verified(
+        rockstream_gateway::auth::Principal::Oidc {
+            issuer: "https://issuer.example".to_string(),
+            sub: "bob".to_string(),
+        }
+        .actor(),
+    );
+    let disabled_authentication_failures = records
+        .iter()
+        .filter(|record| {
+            record.actor == disabled_identity
+                && record.action == SecurityAuditClass::AuthenticationFailure
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        disabled_authentication_failures.len(),
+        2,
+        "each disabled OIDC login attempt must have one durable failure audit: {records:#?}"
+    );
+    for record in disabled_authentication_failures {
+        let mut normalized_record = record.clone();
+        normalized_record.event_id = "gateway-authn:<32 hex>".to_string();
+        normalized_record.timestamp_ms = 0;
+        normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_string());
+        assert_eq!(
+            normalized_record,
+            SecurityAuditRecord {
+                format_version: SECURITY_AUDIT_FORMAT_VERSION,
+                event_id: "gateway-authn:<32 hex>".to_string(),
+                timestamp_ms: 0,
+                actor: disabled_identity.clone(),
+                target: AuditField::Unknown,
+                scope: AuditField::NotApplicable,
+                action: SecurityAuditClass::AuthenticationFailure,
+                outcome: SecurityAuditOutcome::Failure,
+                correlation: AuditCorrelation::Observed("<32 hex>".to_string()),
+                operation_id: AuditField::NotApplicable,
+                policy_revision: AuditField::Unknown,
+                before_state: AuditField::NotApplicable,
+                after_state: AuditField::NotApplicable,
+            }
+        );
+    }
+    let unknown_authentication_failures = records
+        .iter()
+        .filter(|record| {
+            record.action == SecurityAuditClass::AuthenticationFailure
+                && record.actor == AuditIdentity::Unknown
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(unknown_authentication_failures.len(), 9);
+    let authentication_failures = records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
+        .collect::<Vec<_>>();
+    assert_eq!(authentication_failures.len(), 11);
+    for record in &authentication_failures {
+        let event_id = record
+            .event_id
+            .strip_prefix("gateway-authn-")
+            .expect("authentication audit ID");
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(record.timestamp_ms > 0);
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
+    let normalized_authentication_failures = unknown_authentication_failures
         .iter()
         .map(|record| {
-            let event_id = record
-                .event_id
-                .strip_prefix("gateway-authn-")
-                .expect("authentication audit ID");
-            assert_eq!(event_id.len(), 32);
-            assert!(u128::from_str_radix(event_id, 16).is_ok());
-            assert!(record.timestamp_ms > 0);
-            assert!(matches!(
-                &record.correlation,
-                AuditCorrelation::Observed(value)
-                    if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
-            ));
-            let mut normalized_record = record.clone();
+            let mut normalized_record = (**record).clone();
             normalized_record.event_id = "gateway-authn:<32 hex>".to_owned();
             normalized_record.timestamp_ms = 0;
             normalized_record.correlation = AuditCorrelation::Observed("<32 hex>".to_owned());
             normalized_record
         })
         .collect::<Vec<_>>();
-    let authentication_event_ids = records[4..]
+    let authentication_event_ids = records
         .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
         .map(|record| record.event_id.as_str())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(
         authentication_event_ids.len(),
-        normalized_authentication_failures.len(),
+        11,
         "authentication failure event IDs must be unique"
     );
+    let expected_unknown_authentication_failure = SecurityAuditRecord {
+        format_version: SECURITY_AUDIT_FORMAT_VERSION,
+        event_id: "gateway-authn:<32 hex>".to_owned(),
+        timestamp_ms: 0,
+        actor: AuditIdentity::Unknown,
+        target: AuditField::Unknown,
+        scope: AuditField::NotApplicable,
+        action: SecurityAuditClass::AuthenticationFailure,
+        outcome: SecurityAuditOutcome::Failure,
+        correlation: AuditCorrelation::Observed("<32 hex>".to_owned()),
+        operation_id: AuditField::NotApplicable,
+        policy_revision: AuditField::Unknown,
+        before_state: AuditField::NotApplicable,
+        after_state: AuditField::NotApplicable,
+    };
     assert_eq!(
         normalized_authentication_failures,
-        vec![normalized_oversized_record.clone(); 9]
+        vec![expected_unknown_authentication_failure; 9]
     );
     let serialized_audit = serde_json::to_string(&records).unwrap();
     assert!(!serialized_audit.contains("bad-token"));
