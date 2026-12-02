@@ -6,7 +6,6 @@
 //! shard layout has settled.
 
 use sha2::Digest;
-use std::net::TcpListener;
 use std::time::Duration;
 use std::{
     io::Read,
@@ -72,9 +71,6 @@ fn role_all_creates_exactly_one_shard_directory() {
         "{}",
         String::from_utf8_lossy(&bootstrap.stderr)
     );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen_addr = listener.local_addr().unwrap();
-    drop(listener);
     let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
         .current_dir(dir.path())
         .env_remove("ROCKSTREAM_CONFIG")
@@ -94,7 +90,7 @@ fn role_all_creates_exactly_one_shard_directory() {
             "--internal-tls-ca-cert-path",
             ca_cert_path.to_str().unwrap(),
             "--listen",
-            &listen_addr.to_string(),
+            "127.0.0.1:0",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
