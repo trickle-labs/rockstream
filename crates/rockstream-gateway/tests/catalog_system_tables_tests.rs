@@ -389,7 +389,7 @@ async fn test_catalog_secrets_redacted() {
     assert_eq!(source_rows.len(), 1);
     assert_eq!(
         source_rows[0][9].as_deref(),
-        Some("failed to connect https://source-user:***@broker:9092")
+        Some("failed to connect https://source-user:[REDACTED]@broker:9092")
     );
     let source_options: serde_json::Value =
         serde_json::from_str(source_rows[0][10].as_deref().unwrap()).unwrap();
