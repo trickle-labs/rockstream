@@ -10,8 +10,7 @@ use rockstream_gateway::{
     catalog_stubs::{
         CatalogCheckpointEntry, CatalogNamespaceEntry, CatalogNodeEntry, CatalogOperationEntry,
         CatalogShardEntry, CatalogSinkEntry, CatalogSourceEntry, CatalogStubs, CatalogTableEntry,
-        CatalogView,
-        CatalogWorkloadEntry, MAX_ARRANGEMENTS_SCAN_ROWS, MAX_CAPABILITIES_SCAN_ROWS,
+        CatalogView, CatalogWorkloadEntry, MAX_ARRANGEMENTS_SCAN_ROWS, MAX_CAPABILITIES_SCAN_ROWS,
         MAX_CATALOG_TABLES_SCAN_ROWS, MAX_CATALOG_WORKLOADS_SCAN_ROWS, MAX_CHECKPOINTS_SCAN_ROWS,
         MAX_NAMESPACES_SCAN_ROWS, MAX_NODES_SCAN_ROWS, MAX_OPERATIONS_SCAN_ROWS,
         MAX_OPERATORS_SCAN_ROWS, MAX_SHARDS_SCAN_ROWS, MAX_SOURCES_SCAN_ROWS, MAX_VIEWS_SCAN_ROWS,
