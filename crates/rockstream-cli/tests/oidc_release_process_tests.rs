@@ -7144,6 +7144,54 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         disabled_after_restart.as_db_error().unwrap().message(),
         "[RS-2400] auth.unauthenticated: verified OIDC identity has no enabled principal mapping. next_steps: Configure the issuer and subject in the durable security catalog"
     );
+    let mut recovered_reader_login = tokio_postgres::Config::new();
+    recovered_reader_login
+        .host("127.0.0.1")
+        .port(restarted_address.port())
+        .user("alice")
+        .password(VALID_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (recovered_reader, recovered_connection) = recovered_reader_login
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_tls.clone(),
+        ))
+        .await
+        .expect("the durable data-reader principal should authenticate after restart");
+    let recovered_connection_task = tokio::spawn(recovered_connection);
+    let recovered_rows = recovered_reader
+        .query("SELECT 1 AS value", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_rows
+            .iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![1i64]
+    );
+    let recovered_denial = recovered_reader
+        .execute("CREATE TABLE blocked_after_restart (id BIGINT)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().code().code(),
+        "42501"
+    );
+    assert_eq!(
+        recovered_denial.as_db_error().unwrap().message(),
+        "[RS-2401] auth.permission_denied: principal 'alice' is not authorized for action 'TableCreate' on public.blocked_after_restart. next_steps: Request an authorized scoped grant, then retry."
+    );
+    let recovered_absent_table = recovered_reader
+        .query("SELECT * FROM blocked_after_restart", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        recovered_absent_table.as_db_error().unwrap().code().code(),
+        "42P01"
+    );
+    drop(recovered_reader);
+    recovered_connection_task.abort();
     restarted_process.0.kill().unwrap();
     restarted_process.0.wait().unwrap();
 
@@ -7210,7 +7258,7 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
         .await
         .unwrap();
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), 16);
+    assert_eq!(records.len(), 18);
     assert_eq!(records[0].action, SecurityAuditClass::GrantChange);
     assert_eq!(records[0].outcome, SecurityAuditOutcome::Success);
     assert_eq!(records[1].action, SecurityAuditClass::GrantChange);
