@@ -14,28 +14,50 @@ set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 
-# Determine the diff range.
-if [ -n "${GITHUB_BASE_REF:-}" ]; then
-    # Running in a GitHub Actions PR — compare PR head against the base branch.
-    BASE_SHA=$(git merge-base "origin/${GITHUB_BASE_REF}" HEAD)
-    RANGE="${BASE_SHA}..HEAD"
-elif [ -n "${BASE:-}" ]; then
-    RANGE="${BASE}..HEAD"
+# Determine the diff range. A queue candidate can contain multiple PRs.
+# Its immutable event base, not HEAD~1 or a moving branch tip, is authoritative.
+if [ "${GITHUB_EVENT_NAME:-}" = merge_group ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    group_diff=$(python3 "$SCRIPT_DIR/ci-merge-group.py" coupling)
+    RANGE="${group_diff%%$'\n'*}"
+    raw_changed_files=""
+    if [[ "$group_diff" == *$'\n'* ]]; then
+        raw_changed_files="${group_diff#*$'\n'}"
+    fi
 else
-    RANGE="HEAD~1..HEAD"
+    if [ -n "${GITHUB_BASE_REF:-}" ]; then
+        # Running in a GitHub Actions PR — compare PR head against the base branch.
+        BASE_SHA=$(git merge-base "origin/${GITHUB_BASE_REF}" HEAD)
+        RANGE="${BASE_SHA}..HEAD"
+    elif [ -n "${BASE:-}" ]; then
+        RANGE="${BASE}..HEAD"
+    else
+        RANGE="HEAD~1..HEAD"
+    fi
+    # A Git failure must not become an empty, passing path filter.
+    raw_changed_files=$(git diff --no-ext-diff --no-textconv --no-renames --name-only "$RANGE" --)
 fi
 
 # Benchmark baselines record measurements, not protocol changes.
-changed_files=$(git diff --name-only "$RANGE" 2>/dev/null \
+changed_files=$(printf '%s\n' "$raw_changed_files" \
     | grep -v '^formal/verus/' \
     | grep -v '/benches/baseline/' || true)
 
-# Blank-line-only edits do not change protocol semantics.
+# Blank-line-only edits do not change protocol semantics. Git's --quiet
+# and --exit-code report raw differences even when --ignore-blank-lines
+# suppresses the patch. Inspect the filtered patch and check Git's status
+# separately, retaining additions, deletions, mode changes and binary diffs.
 substantive_files=""
 while IFS= read -r file; do
-    if [ -n "$file" ] && ! git diff --quiet --ignore-blank-lines "$RANGE" -- "$file"; then
-        substantive_files+="${file}"$'\n'
+    [ -n "$file" ] || continue
+    if patch=$(git --literal-pathspecs diff --patch --no-color --no-renames --no-ext-diff --no-textconv --ignore-blank-lines "$RANGE" -- "$file"); then
+        [ -n "$patch" ] || continue
+    else
+        status=$?
+        echo "check-path-coupling: could not inspect changed path" >&2
+        exit "$status"
     fi
+    substantive_files+="${file}"$'\n'
 done < <(printf '%s\n' "$changed_files")
 changed_files="${substantive_files%$'\n'}"
 
@@ -98,7 +120,7 @@ rust_test_only_change() {
     base_line=$(test_module_line "$RANGE_BASE" "$file")
     head_line=$(test_module_line "$RANGE_HEAD" "$file")
     [[ -n "$base_line" && -n "$head_line" ]] || return 1
-    hunks=$(git diff --unified=0 "$RANGE" -- "$file" | grep '^@@' || true)
+    hunks=$(git --literal-pathspecs diff --no-renames --no-ext-diff --no-textconv --unified=0 "$RANGE" -- "$file" | grep '^@@' || true)
     [[ -n "$hunks" ]] || return 1
 
     while IFS= read -r header; do

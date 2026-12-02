@@ -15,10 +15,16 @@ on:
       - "**/AGENTS.md"
       - "**/openwiki/**"
       - "**/.openwikiignore"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   workflow_dispatch:
   schedule:
     # Ready PRs and main pushes retain the existing gates; this clean-state pass is weekly.
     - cron: "47 20 * * 1"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -38,6 +44,7 @@ jobs:
       expensive: ${{ steps.select.outputs.expensive }}
       scope: ${{ steps.select.outputs.scope }}
       deferred: ${{ steps.select.outputs.deferred }}
+      merge_group_identity: ${{ steps.select.outputs.merge_group_identity }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -200,6 +207,8 @@ jobs:
         run: python3 -B scripts/ci-sccache-pilot.test.py
       - name: CI prose-only scope and required-check self-tests
         run: python3 -B scripts/ci-scope.test.py
+      - name: CI merge-group admission self-tests
+        run: python3 -B scripts/ci-merge-group.test.py
       - name: CI post-merge audit self-tests
         run: python3 -B scripts/ci-post-merge-audit.test.py
       - name: Validate Cargo test target assignment
@@ -452,7 +461,7 @@ jobs:
           - storage-sql
           - gateway-components
     permissions:
-      actions: write
+      actions: read
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -648,7 +657,7 @@ jobs:
               echo "run=false" >> "$GITHUB_OUTPUT"
             fi
           else
-            # push to main / tags always runs the full formal-verify suite.
+            # Merge groups, main pushes, tags, schedule and dispatch run the full suite.
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Install FizzBee

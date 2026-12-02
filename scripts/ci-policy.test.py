@@ -78,6 +78,25 @@ class PolicyTests(unittest.TestCase):
                           "needs.ci-policy.outputs.scope == 'full'", blocks[job])
         self.assertIn("needs: docker-build", blocks["control-plane-ha"])
 
+    def test_merge_group_workflow_wiring(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))
+        self.assertEqual(blocks["merge_group"].strip(), "types: [checks_requested]\n    branches: [main]")
+        self.assertIn("merge_group_identity: ${{ steps.select.outputs.merge_group_identity }}", blocks["ci-policy"])
+        self.assertIn("fetch-depth: 0", blocks["ci-policy"])
+        self.assertIn("fetch-depth: 0", blocks["check-quality"])
+        self.assertIn("run: python3 -B scripts/ci-merge-group.test.py", blocks["check-quality"])
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertNotIn("actions: write", workflow)
+        self.assertIn("group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}", workflow)
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}",
+            workflow,
+        )
+        for job in ("check", "verus-verify", "benchmark"):
+            self.assertIn("run: python3 scripts/ci-scope.py check", blocks[job])
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", blocks["release-version-check"])
+
     def test_draft_admission_wiring(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", workflow, re.M | re.S))

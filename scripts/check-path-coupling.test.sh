@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The local-history fixtures must not inherit the caller's queue event.
+unset GITHUB_EVENT_NAME
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -17,8 +20,10 @@ git -C "$TMP_ROOT" commit -q -m baseline
 assert_output() {
 	local expected="$1"
 	local actual
-	actual="$(cd "$TMP_ROOT" && GITHUB_BASE_REF= BASE=HEAD~1 "$ROOT/scripts/check-path-coupling.sh" 2>&1)"
-	if [[ "$actual" != "$expected" ]]; then
+	local status=0
+	actual="$(cd "$TMP_ROOT" && GITHUB_BASE_REF= BASE=HEAD~1 "$ROOT/scripts/check-path-coupling.sh" 2>&1)" || status=$?
+	if [[ "$status" -ne 0 || "$actual" != "$expected" ]]; then
+		echo "unexpected exit status: $status (expected 0)" >&2
 		echo "$actual"
 		echo "expected: $expected" >&2
 		exit 1
@@ -60,6 +65,24 @@ printf 'const VALUE: &str = "ab";\n\n' > "$TMP_ROOT/crates/rockstream-control/sr
 git -C "$TMP_ROOT" add .
 git -C "$TMP_ROOT" commit -q -m whitespace-only-coordination
 assert_output "check-path-coupling: no changed files found for range 'HEAD~1..HEAD' — skipping."
+
+printf 'const VALUE: &str = "ab";\n' > "$TMP_ROOT/crates/rockstream-control/src/lib.rs"
+git -C "$TMP_ROOT" add .
+git -C "$TMP_ROOT" commit -q -m remove-blank-line-only
+assert_output "check-path-coupling: no changed files found for range 'HEAD~1..HEAD' — skipping."
+
+# The filtered diff must not hide a metadata-only coordination change.
+chmod +x "$TMP_ROOT/crates/rockstream-control/src/lib.rs"
+git -C "$TMP_ROOT" update-index --chmod=+x crates/rockstream-control/src/lib.rs
+git -C "$TMP_ROOT" commit -q -m coordination-mode-change
+expected="$(printf '\nPATH-COUPLING VIOLATION: coordination source or DESIGN.md changed without a\ncorresponding touch to formal/*.fizz or FIZZBEE_TEST_PLAN.md.\n\nChanged coordination files:\ncrates/rockstream-control/src/lib.rs\n\nFix: update the relevant FizzBee model and/or FIZZBEE_TEST_PLAN.md §3.6\nto reflect the protocol change before merging.\n\nSee FIZZBEE_TEST_PLAN.md §4.4 DC.2 for the full policy.')"
+assert_failure "$expected"
+
+# An invalid range must not be treated as a blank-line-only diff.
+if (cd "$TMP_ROOT" && GITHUB_BASE_REF= BASE=nonexistent-base "$ROOT/scripts/check-path-coupling.sh") >/dev/null 2>&1; then
+	echo "invalid diff range unexpectedly passed" >&2
+	exit 1
+fi
 
 touch "$TMP_ROOT/crates/rockstream-storage/src/catalog/snapshot.rs"
 git -C "$TMP_ROOT" add .
