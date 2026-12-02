@@ -11237,7 +11237,8 @@ async fn operator_scoped_backup_grant_keeps_support_artifact_sanitized() {
         .expect("MinIO is required for scoped-backup release qualification");
     let temp = tempfile::tempdir().unwrap();
     let storage = temp.path().join("control-storage");
-    let backup_destination = temp.path().join("scoped-backup");
+    let protected_request_fixture = "scoped-backup-protected-request-fixture-7319";
+    let backup_destination = temp.path().join(protected_request_fixture);
     let pki = rockstream_test_support::pki::TestPki::generate();
     let control_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
@@ -11483,6 +11484,28 @@ async fn operator_scoped_backup_grant_keeps_support_artifact_sanitized() {
     };
     assert_eq!(completed.progress, "100%");
     assert_eq!(completed.phase, "completed");
+
+    let artifact_id = uuid::Uuid::new_v4().to_string();
+    let artifact = client
+        .generate_support_artifact(GenerateSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            node_id: String::new(),
+            idempotency_key: artifact_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(artifact.opaque_id, artifact_id);
+    let generated_at_ms = artifact.expires_at_ms - 600_000;
+    let expected_content = format!(
+        "{{\"format_version\":1,\"generated_at_ms\":{generated_at_ms},\"scope\":\"cluster\",\"source_version\":\"rockstream:{}\",\"topology_revision\":1,\"active_operations\":1,\"retained_operations\":4,\"node\":null}}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
+    let content = String::from_utf8(content).unwrap();
+    assert_eq!(content, expected_content);
+    assert!(!content.contains(protected_request_fixture));
+    assert_eq!(expires_at_ms, artifact.expires_at_ms);
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
