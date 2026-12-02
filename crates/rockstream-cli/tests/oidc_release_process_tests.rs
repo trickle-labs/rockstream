@@ -11198,12 +11198,12 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         .iter()
         .filter(|record| {
             record.action == SecurityAuditClass::AuthorizationDenial
-                && record.target == AuditField::Known("SupportDownload".to_owned())
+                && record.target == AuditField::Known(format!("support-artifact:{artifact_id}"))
         })
         .collect::<Vec<_>>();
     assert_eq!(denials.len(), 1);
     let denial = denials[0];
-    assert!(denial.event_id.starts_with("management-denial-"));
+    assert!(denial.event_id.starts_with("support-artifact-"));
     assert!(denial.timestamp_ms > 0);
     assert_eq!(
         denial,
@@ -11212,7 +11212,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             event_id: denial.event_id.clone(),
             timestamp_ms: denial.timestamp_ms,
             actor: AuditIdentity::Verified("principal:1".to_owned()),
-            target: AuditField::Known("SupportDownload".to_owned()),
+            target: AuditField::Known(format!("support-artifact:{artifact_id}")),
             scope: AuditField::Known(
                 serde_json::to_string(&PolicyScope::Artifact {
                     opaque_id: artifact_id,
