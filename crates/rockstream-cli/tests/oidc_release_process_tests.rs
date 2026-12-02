@@ -11121,7 +11121,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         management_address,
         &pki,
         Some((minio_port, bucket)),
-        false,
+        true,
         Some(operator),
         true,
         false,
@@ -11176,8 +11176,12 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         })
         .await
         .unwrap_err();
-    assert_eq!(denial.code(), tonic::Code::PermissionDenied);
-    assert_eq!(denial.message(), "management action is not authorized");
+    assert_eq!(denial.code(), tonic::Code::NotFound);
+    assert_eq!(denial.message(), "support artifact not found or expired");
+
+    let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
+    assert_eq!(String::from_utf8(content).unwrap(), expected_content);
+    assert_eq!(expires_at_ms, artifact.expires_at_ms);
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
@@ -11194,12 +11198,12 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         .iter()
         .filter(|record| {
             record.action == SecurityAuditClass::AuthorizationDenial
-                && record.target == AuditField::Known("SupportDownload".to_owned())
+                && record.target == AuditField::Known(format!("support-artifact:{artifact_id}"))
         })
         .collect::<Vec<_>>();
     assert_eq!(denials.len(), 1);
     let denial = denials[0];
-    assert!(denial.event_id.starts_with("management-denial-"));
+    assert!(denial.event_id.starts_with("support-artifact-"));
     assert!(denial.timestamp_ms > 0);
     assert_eq!(
         denial,
@@ -11208,7 +11212,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             event_id: denial.event_id.clone(),
             timestamp_ms: denial.timestamp_ms,
             actor: AuditIdentity::Verified("principal:1".to_owned()),
-            target: AuditField::Known("SupportDownload".to_owned()),
+            target: AuditField::Known(format!("support-artifact:{artifact_id}")),
             scope: AuditField::Known(
                 serde_json::to_string(&PolicyScope::Artifact {
                     opaque_id: artifact_id,
