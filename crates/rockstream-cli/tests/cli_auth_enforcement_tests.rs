@@ -206,6 +206,70 @@ async fn configured_mtls_auth_mode_rejects_a_mismatched_key_before_listening() {
     );
 }
 
+#[tokio::test]
+async fn release_cli_rejects_mismatched_mtls_key_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.cli_key_path);
+    node_config.gateway.tls.ca_cert_path = Some(pki.ca_cert_path);
+    let config_path = tmp.path().join("node.toml");
+    let storage = tmp.path().join("storage");
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--auth",
+            "mtls",
+        ])
+        .env("RUST_LOG", "off")
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await
+    {
+        Ok(status) => status.unwrap(),
+        Err(_) => {
+            child.kill().await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            panic!(
+                "gateway did not reject the mismatched mTLS key before listening: stdout={}, stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    let output = child.wait_with_output().await.unwrap();
+    assert_eq!(output.status, status);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(500)])
+    );
+    let detail = "gateway mTLS configuration is invalid: [RS-2405] auth.tls_config_invalid: keys may not be consistent: KeyMismatch. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process.";
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        format!(
+            "[RS-0002] config.invalid: Configuration error (detail={detail}) (correlation_id=<correlation_id> context=detail={detail}) next_steps: Check configuration file and CLI flags.\n  next steps: Check the gateway certificate, key, and client CA files.\n"
+        )
+    );
+}
+
 #[test]
 fn oidc_missing_configuration_fails_before_storage_or_listener_start() {
     let tmp = tempfile::tempdir().unwrap();
