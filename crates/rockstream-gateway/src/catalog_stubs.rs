@@ -2481,7 +2481,7 @@ impl CatalogStubs {
                 vec![
                     Some(sink.name),
                     Some(sink.format),
-                    Some(sink.path),
+                    Some(sanitize_catalog_secret(&sink.path)),
                     Some(sink.catalog),
                     Some(sink.state.clone()),
                     (sink.state == "REMOVED").then(|| REMOVED_CONNECTOR_REMEDIATION.to_string()),
@@ -6165,7 +6165,7 @@ fn redacted_source_options(options: &HashMap<String, String>) -> HashMap<String,
                 if redacted {
                     "<redacted>".to_string()
                 } else {
-                    value.clone()
+                    sanitize_catalog_secret(value)
                 },
             )
         })

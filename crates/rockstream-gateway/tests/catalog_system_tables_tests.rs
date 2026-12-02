@@ -9,8 +9,8 @@ static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use rockstream_gateway::{
     catalog_stubs::{
         CatalogCheckpointEntry, CatalogNamespaceEntry, CatalogNodeEntry, CatalogOperationEntry,
-        CatalogShardEntry, CatalogSourceEntry, CatalogStubs, CatalogTableEntry, CatalogView,
-        CatalogWorkloadEntry, MAX_ARRANGEMENTS_SCAN_ROWS, MAX_CAPABILITIES_SCAN_ROWS,
+        CatalogShardEntry, CatalogSinkEntry, CatalogSourceEntry, CatalogStubs, CatalogTableEntry,
+        CatalogView, CatalogWorkloadEntry, MAX_ARRANGEMENTS_SCAN_ROWS, MAX_CAPABILITIES_SCAN_ROWS,
         MAX_CATALOG_TABLES_SCAN_ROWS, MAX_CATALOG_WORKLOADS_SCAN_ROWS, MAX_CHECKPOINTS_SCAN_ROWS,
         MAX_NAMESPACES_SCAN_ROWS, MAX_NODES_SCAN_ROWS, MAX_OPERATIONS_SCAN_ROWS,
         MAX_OPERATORS_SCAN_ROWS, MAX_SHARDS_SCAN_ROWS, MAX_SOURCES_SCAN_ROWS, MAX_VIEWS_SCAN_ROWS,
@@ -301,8 +301,16 @@ async fn test_catalog_secrets_redacted() {
         table_name: None,
         source_type: "kafka".to_string(),
         options: HashMap::from([
+            (
+                "bootstrap_servers".to_string(),
+                "kafka://source-user:supersecretpassword@broker:9092".to_string(),
+            ),
             ("private_key".to_string(), "source-private-key".to_string()),
             ("access_key".to_string(), "source-access-key".to_string()),
+            (
+                "topic".to_string(),
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl".to_string(),
+            ),
         ]),
         format: "json".to_string(),
         status: "READY".to_string(),
@@ -311,6 +319,24 @@ async fn test_catalog_secrets_redacted() {
         secret_consumer: None,
         secret_namespace: None,
     });
+    assert!(catalog.add_sink(CatalogSinkEntry {
+        name: "sink-sec".to_string(),
+        view: "source-sec".to_string(),
+        format: "PARQUET".to_string(),
+        path: "s3://sink-user:sink-password@bucket/archive".to_string(),
+        snapshot_interval_epochs: None,
+        snapshot_interval_ms: None,
+        parquet_row_group_bytes: None,
+        format_version: None,
+        partition_by: vec![],
+        catalog: "filesystem".to_string(),
+        secret_name: None,
+        security_protocol: None,
+        secret_consumer: None,
+        secret_namespace: None,
+        last_snapshot_epoch: None,
+        state: "OK".to_string(),
+    }));
 
     catalog.record_checkpoint(CatalogCheckpointEntry {
         checkpoint_id: 2002,
@@ -355,8 +381,22 @@ async fn test_catalog_secrets_redacted() {
         source_options,
         serde_json::json!({
             "access_key": "<redacted>",
+            "bootstrap_servers": "kafka://source-user:***@broker:9092",
             "private_key": "<redacted>",
+            "topic": "***",
         })
+    );
+
+    assert_eq!(
+        simple_rows(&client, "SHOW SINKS").await,
+        vec![vec![
+            Some("sink-sec".to_string()),
+            Some("PARQUET".to_string()),
+            Some("s3://sink-user:***@bucket/archive".to_string()),
+            Some("filesystem".to_string()),
+            Some("OK".to_string()),
+            None,
+        ]]
     );
 }
 
