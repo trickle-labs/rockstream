@@ -1349,17 +1349,17 @@ fn validate_start_auth_modes(
                     .auth
                     .oidc_issuer
                     .as_deref()
-                    .is_none_or(str::is_empty)
+                    .is_none_or(|value| value.trim().is_empty())
                     || node_config
                         .auth
                         .oidc_audience
                         .as_deref()
-                        .is_none_or(str::is_empty)
+                        .is_none_or(|value| value.trim().is_empty())
                     || node_config
                         .auth
                         .oidc_jwks_url
                         .as_deref()
-                        .is_none_or(str::is_empty) =>
+                        .is_none_or(|value| value.trim().is_empty()) =>
             {
                 return Err(CliError::new(
                         RS_0002,
@@ -4136,6 +4136,43 @@ mod tests {
             "RS-0002 OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url\n  next steps: Configure the issuer, audience, and JWKS endpoint before starting the gateway."
         );
         assert!(!storage.exists());
+    }
+
+    #[test]
+    fn whitespace_oidc_requirements_fail_before_startup_side_effects() {
+        for field in ["issuer", "audience", "jwks"] {
+            let parent = tempfile::tempdir().unwrap();
+            let storage = parent.path().join("configured-auth");
+            let mut node_config = rockstream_types::config::NodeConfig::default();
+            node_config.auth.mode = "oidc".to_string();
+            node_config.auth.oidc_issuer = Some("https://issuer.example".to_string());
+            node_config.auth.oidc_audience = Some("rockstream".to_string());
+            node_config.auth.oidc_jwks_url = Some("https://issuer.example/jwks".to_string());
+            node_config.gateway.tls.cert_path = Some(PathBuf::from("gateway.pem"));
+            node_config.gateway.tls.key_path = Some(PathBuf::from("gateway-key.pem"));
+            match field {
+                "issuer" => node_config.auth.oidc_issuer = Some(" \t".to_string()),
+                "audience" => node_config.auth.oidc_audience = Some(" \t".to_string()),
+                "jwks" => node_config.auth.oidc_jwks_url = Some(" \t".to_string()),
+                _ => unreachable!(),
+            }
+            let opts = StartOptions {
+                storage: storage.clone(),
+                auth_mode: "oidc".to_string(),
+                node_config: Some(node_config),
+                ..StartOptions::default()
+            };
+
+            let err = run_start(&opts).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "RS-0002 OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url\n  next steps: Configure the issuer, audience, and JWKS endpoint before starting the gateway."
+            );
+            assert!(
+                !storage.exists(),
+                "whitespace OIDC {field} created startup storage"
+            );
+        }
     }
 
     #[test]
