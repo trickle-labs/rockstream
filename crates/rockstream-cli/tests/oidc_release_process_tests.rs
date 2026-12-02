@@ -11121,7 +11121,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         management_address,
         &pki,
         Some((minio_port, bucket)),
-        false,
+        true,
         Some(operator),
         true,
         false,
@@ -11176,8 +11176,12 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         })
         .await
         .unwrap_err();
-    assert_eq!(denial.code(), tonic::Code::PermissionDenied);
-    assert_eq!(denial.message(), "management action is not authorized");
+    assert_eq!(denial.code(), tonic::Code::NotFound);
+    assert_eq!(denial.message(), "support artifact not found or expired");
+
+    let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
+    assert_eq!(String::from_utf8(content).unwrap(), expected_content);
+    assert_eq!(expires_at_ms, artifact.expires_at_ms);
 
     process.0.kill().unwrap();
     process.0.wait().unwrap();
