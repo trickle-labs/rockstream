@@ -181,6 +181,31 @@ async fn configured_mtls_auth_mode_fails_closed_without_gateway_tls() {
     );
 }
 
+#[tokio::test]
+async fn configured_mtls_auth_mode_rejects_a_mismatched_key_before_listening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "mtls".to_string();
+    node_config.gateway.tls.cert_path = Some(pki.gateway_cert_path);
+    node_config.gateway.tls.key_path = Some(pki.cli_key_path);
+    node_config.gateway.tls.ca_cert_path = Some(pki.ca_cert_path);
+    let mut opts = test_options(
+        tmp.path().join("mtls"),
+        "mtls",
+        Some("127.0.0.1:0".to_string()),
+    );
+    opts.node_config = Some(node_config);
+
+    let error = start_gateway(&opts)
+        .await
+        .expect_err("mTLS startup must reject a key that does not match its certificate");
+    assert_eq!(
+        error.to_string(),
+        "RS-0002 gateway mTLS configuration is invalid: [RS-2405] auth.tls_config_invalid: keys may not be consistent: KeyMismatch. next_steps: Verify the configured paths point to valid PEM-encoded certificate/key files readable by the gateway process.\n  next steps: Check the gateway certificate, key, and client CA files."
+    );
+}
+
 #[test]
 fn oidc_missing_configuration_fails_before_storage_or_listener_start() {
     let tmp = tempfile::tempdir().unwrap();
