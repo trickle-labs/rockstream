@@ -1,0 +1,54 @@
+# Reference topology for one three-AZ regional cell. Capacity numbers are
+# placement limits only; workload ceilings still require measured qualification.
+objectStore:
+  enabled: true
+  endpoint: "https://s3.us-east-1.amazonaws.com"
+  bucket: "rockstream-regional-cell"
+  region: "us-east-1"
+  existingSecret: "rockstream-objectstore"
+
+minio:
+  enabled: false
+
+control:
+  replicas: 3
+  topologySpreadConstraints:
+    - maxSkew: 1
+      minDomains: 3
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: rockstream
+          app.kubernetes.io/component: control
+
+worker:
+  replicas: 6
+  autoscaling:
+    enabled: false
+  topologySpreadConstraints:
+    - maxSkew: 1
+      minDomains: 3
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: rockstream
+          app.kubernetes.io/component: worker
+
+gateway:
+  replicas: 3
+  autoscaling:
+    enabled: false
+  topologySpreadConstraints:
+    - maxSkew: 1
+      minDomains: 3
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: rockstream
+          app.kubernetes.io/component: gateway
+
+compactor:
+  enabled: false

@@ -10,6 +10,7 @@ Choose a path by what you need to do:
 - Apply the [schema-evolution cookbook](schema-evolution.md) when a view or
   PostgreSQL source changes.
 - Read the [history](history.md) and [architecture decisions](adr/README.md).
+- See the proposed [regional-cell qualification contract](testing/regional-cell-qualification.md).
 
 ## Reference
 

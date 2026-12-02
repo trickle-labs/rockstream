@@ -78,6 +78,14 @@ All unit files implement defense-in-depth Linux sandboxing:
 
 Production Kubernetes manifests and a minimal Helm chart are provided in `deploy/kubernetes/` and `deploy/helm/rockstream/`.
 
+The proposed three-AZ cell topology is available as
+`deploy/helm/rockstream/values-regional-cell.yaml`. It fixes control, worker,
+and gateway replicas and requires three eligible zone domains; see
+[`docs/testing/regional-cell-qualification.md`](testing/regional-cell-qualification.md)
+for its limits. The profile requires Kubernetes 1.30 or newer and an existing
+object-store Secret. It is a renderable deployment profile, not measured
+capacity or multi-AZ qualification evidence.
+
 ### Architecture on Kubernetes
 
 ```

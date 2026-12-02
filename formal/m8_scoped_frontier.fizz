@@ -1,0 +1,30 @@
+MAX_EPOCH = 2
+
+def scope_meet(frontiers):
+    return min(frontiers[0], frontiers[1])
+
+action Init:
+    shard_frontiers = [[0, 0], [0, 0]]
+    published_frontiers = [0, 0]
+
+atomic fair action AdvanceHealthyMember0:
+    require shard_frontiers[0][0] < MAX_EPOCH
+    shard_frontiers[0][0] = shard_frontiers[0][0] + 1
+
+atomic fair action AdvanceHealthyMember1:
+    require shard_frontiers[0][1] < MAX_EPOCH
+    shard_frontiers[0][1] = shard_frontiers[0][1] + 1
+
+atomic fair action PublishHealthyScope:
+    candidate = scope_meet(shard_frontiers[0])
+    require candidate > published_frontiers[0]
+    published_frontiers[0] = candidate
+
+always assertion M8_S1_ScopeMeetSafety:
+    return published_frontiers[0] <= scope_meet(shard_frontiers[0]) and published_frontiers[1] <= scope_meet(shard_frontiers[1])
+
+always eventually assertion M8_L1_HealthyScopeProgress:
+    return published_frontiers[0] == MAX_EPOCH
+
+exists assertion COV_M8_IndependentProgress:
+    return published_frontiers[0] == MAX_EPOCH and published_frontiers[1] == 0

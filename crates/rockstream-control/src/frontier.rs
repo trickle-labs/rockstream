@@ -726,6 +726,198 @@ impl FrontierAggregator {
     }
 }
 
+/// Maximum number of explicitly configured consistency scopes in this registry.
+/// This is a memory bound, not a qualified regional-cell capacity.
+pub const MAX_FRONTIER_SCOPES: usize = 1024;
+/// Maximum length in bytes of a configured scope identity.
+pub const MAX_FRONTIER_SCOPE_BYTES: usize = 256;
+
+/// Rejection of an inconsistent scope configuration or snapshot request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScopedFrontierError {
+    #[error("RS-8004 frontier scope configuration rejected: scope identity is empty or too long")]
+    InvalidScope,
+    #[error("RS-8004 frontier scope configuration rejected: duplicate scope identity")]
+    DuplicateScope,
+    #[error("RS-8004 frontier scope configuration rejected: shard {0} belongs to multiple scopes")]
+    DuplicateShard(ShardId),
+    #[error("RS-8004 frontier scope configuration rejected: scope or total shard limit exceeded")]
+    Capacity,
+    #[error("RS-8004 frontier scope configuration rejected: no scopes configured")]
+    EmptyRegistry,
+    #[error("RS-8004 frontier snapshot rejected: no consistency scope supplied")]
+    MissingSnapshotScope,
+    #[error("RS-8004 frontier snapshot rejected: multiple consistency scopes or generations")]
+    CrossScopeSnapshot,
+    #[error(transparent)]
+    Aggregator(#[from] AggregatorError),
+}
+
+/// In-memory frontier observation, tied to the exact membership that produced it.
+/// An absent epoch must not be interpreted as a complete snapshot at epoch zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedFrontierObservation {
+    pub scope: String,
+    pub generation: FrontierGeneration,
+    pub epoch: Option<Epoch>,
+}
+
+/// Diagnostic observation of one scope. Unreported members block completeness;
+/// once all have reported, the minimum-epoch members constrain progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedFrontierStatus {
+    pub observation: ScopedFrontierObservation,
+    pub blocking_shards: Vec<ShardId>,
+}
+
+/// Bounded collection of independently advancing ADR 0005 memberships.
+///
+/// Memberships must come from trusted configuration, never from worker reports.
+/// A shard can belong to only one scope. The memberships are immutable for the
+/// lifetime of this registry; changing them requires a new authoritative
+/// generation and a new registry. No publication is imported on reconstruction.
+///
+/// This is an in-memory coordination primitive, not a durable membership
+/// authority or query-snapshot implementation. In particular, callers must
+/// establish the catalog's transaction/dependency boundary and validate the
+/// current shard lease before ingesting a report.
+pub struct ScopedFrontiers {
+    scopes: BTreeMap<String, FrontierAggregator>,
+}
+
+impl ScopedFrontiers {
+    pub fn new(
+        memberships: impl IntoIterator<Item = FrontierMembership>,
+    ) -> Result<Self, ScopedFrontierError> {
+        let mut scopes = BTreeMap::new();
+        let mut shards = std::collections::BTreeSet::new();
+        for membership in memberships {
+            if membership.scope.trim().is_empty()
+                || membership.scope.len() > MAX_FRONTIER_SCOPE_BYTES
+            {
+                return Err(ScopedFrontierError::InvalidScope);
+            }
+            if scopes.contains_key(&membership.scope) {
+                return Err(ScopedFrontierError::DuplicateScope);
+            }
+            if scopes.len() == MAX_FRONTIER_SCOPES
+                || membership.active.len() > MAX_REGISTERED_SHARDS - shards.len()
+            {
+                return Err(ScopedFrontierError::Capacity);
+            }
+            for &shard in membership.active.keys() {
+                if !shards.insert(shard) {
+                    return Err(ScopedFrontierError::DuplicateShard(shard));
+                }
+            }
+            scopes.insert(
+                membership.scope.clone(),
+                FrontierAggregator::with_membership(membership),
+            );
+        }
+        if scopes.is_empty() {
+            return Err(ScopedFrontierError::EmptyRegistry);
+        }
+        Ok(Self { scopes })
+    }
+
+    /// Route only to configured scopes. The control service verifies the
+    /// reporting worker's current lease before calling this method.
+    pub(crate) fn ingest_report(
+        &self,
+        report: MembershipFrontierReport,
+    ) -> Result<ScopedFrontierObservation, AggregatorError> {
+        let aggregator = self
+            .scopes
+            .get(&report.scope)
+            .ok_or(AggregatorError::ScopeMismatch)?;
+        let scope = report.scope.clone();
+        let generation = report.generation;
+        aggregator.ingest_membership_report(report)?;
+        Ok(ScopedFrontierObservation {
+            scope,
+            generation,
+            epoch: aggregator.cluster_frontier().epoch,
+        })
+    }
+
+    fn aggregator_for(
+        &self,
+        scope: &str,
+        generation: FrontierGeneration,
+    ) -> Result<&FrontierAggregator, AggregatorError> {
+        let aggregator = self
+            .scopes
+            .get(scope)
+            .ok_or(AggregatorError::ScopeMismatch)?;
+        let inner = aggregator.inner.lock();
+        let membership = inner
+            .membership
+            .as_ref()
+            .ok_or(AggregatorError::MembershipNotConfigured)?;
+        if membership.generation != generation {
+            return Err(AggregatorError::GenerationMismatch {
+                expected: membership.generation.0,
+                actual: generation.0,
+            });
+        }
+        Ok(aggregator)
+    }
+
+    /// Resolve a common frontier for catalog-resolved relation identities.
+    /// Never combine epochs from different scopes, even if numerically equal.
+    /// `None` means no complete frontier exists; it is not a read permission.
+    pub fn common_frontier(
+        &self,
+        identities: &[(&str, FrontierGeneration)],
+    ) -> Result<Option<Epoch>, ScopedFrontierError> {
+        let (scope, generation) = identities
+            .first()
+            .copied()
+            .ok_or(ScopedFrontierError::MissingSnapshotScope)?;
+        if identities
+            .iter()
+            .any(|identity| *identity != (scope, generation))
+        {
+            return Err(ScopedFrontierError::CrossScopeSnapshot);
+        }
+        Ok(self
+            .aggregator_for(scope, generation)?
+            .cluster_frontier()
+            .epoch)
+    }
+
+    /// Read the frontier and its limiting members under the same lock.
+    pub fn status(
+        &self,
+        scope: &str,
+        generation: FrontierGeneration,
+    ) -> Result<ScopedFrontierStatus, AggregatorError> {
+        let aggregator = self.aggregator_for(scope, generation)?;
+        let inner = aggregator.inner.lock();
+        let mut blocking_shards: Vec<_> = inner
+            .membership_epochs
+            .iter()
+            .filter_map(|(&shard, epoch)| epoch.is_none().then_some(shard))
+            .collect();
+        if blocking_shards.is_empty() {
+            blocking_shards = inner
+                .membership_epochs
+                .iter()
+                .filter_map(|(&shard, epoch)| (*epoch == inner.published).then_some(shard))
+                .collect();
+        }
+        Ok(ScopedFrontierStatus {
+            observation: ScopedFrontierObservation {
+                scope: scope.to_owned(),
+                generation,
+                epoch: inner.published,
+            },
+            blocking_shards,
+        })
+    }
+}
+
 impl Default for FrontierAggregator {
     fn default() -> Self {
         Self::new()
@@ -1625,5 +1817,293 @@ mod lease_tests {
         );
         assert!(other.acquire_lease().await.unwrap());
         assert_eq!(other.cluster_frontier().epoch, None);
+    }
+}
+
+#[cfg(test)]
+mod scoped_frontier_tests {
+    use super::*;
+
+    fn membership(scope: &str, generation: u64, shards: &[u64]) -> FrontierMembership {
+        shards.iter().fold(
+            FrontierMembership::new(scope, FrontierGeneration(generation)),
+            |membership, &shard| membership.with_active(ShardId(shard), ShardIncarnation(1)),
+        )
+    }
+
+    fn report(scope: &str, generation: u64, shard: u64, epoch: Epoch) -> MembershipFrontierReport {
+        MembershipFrontierReport::new(
+            scope,
+            FrontierGeneration(generation),
+            ShardId(shard),
+            ShardIncarnation(1),
+            LeaseToken(1),
+            epoch,
+        )
+    }
+
+    #[test]
+    fn independent_scopes_wait_for_only_their_own_members() {
+        let registry = ScopedFrontiers::new([
+            membership("db-a", 1, &[1, 2]),
+            membership("db-b", 5, &[3, 4]),
+        ])
+        .unwrap();
+        let a = FrontierGeneration(1);
+        let b = FrontierGeneration(5);
+        assert_eq!(
+            registry
+                .ingest_report(report("db-a", 1, 1, 12))
+                .unwrap()
+                .epoch,
+            None
+        );
+        assert_eq!(
+            registry.status("db-a", a).unwrap().blocking_shards,
+            vec![ShardId(2)]
+        );
+        assert_eq!(
+            registry
+                .ingest_report(report("db-b", 5, 3, 2))
+                .unwrap()
+                .epoch,
+            None
+        );
+        assert_eq!(
+            registry
+                .ingest_report(report("db-a", 1, 2, 10))
+                .unwrap()
+                .epoch,
+            Some(10)
+        );
+        assert_eq!(registry.status("db-b", b).unwrap().observation.epoch, None);
+        assert_eq!(
+            registry
+                .ingest_report(report("db-b", 5, 4, 3))
+                .unwrap()
+                .epoch,
+            Some(2)
+        );
+        assert_eq!(
+            registry.status("db-a", a).unwrap().blocking_shards,
+            vec![ShardId(2)]
+        );
+        assert_eq!(
+            registry.status("db-b", b).unwrap().blocking_shards,
+            vec![ShardId(3)]
+        );
+        assert_eq!(
+            registry
+                .ingest_report(report("db-a", 1, 2, 15))
+                .unwrap()
+                .epoch,
+            Some(12)
+        );
+        assert_eq!(
+            registry.status("db-b", b).unwrap().observation.epoch,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn fizzbee_m8_scope_meet_progress_matches_model() {
+        const MAX_EPOCH: Epoch = 2;
+
+        let registry = ScopedFrontiers::new([
+            membership("healthy", 1, &[1, 2]),
+            membership("stalled", 1, &[3, 4]),
+        ])
+        .unwrap();
+        let generation = FrontierGeneration(1);
+        for (scope, shard) in [
+            ("healthy", 1),
+            ("healthy", 2),
+            ("stalled", 3),
+            ("stalled", 4),
+        ] {
+            registry.ingest_report(report(scope, 1, shard, 0)).unwrap();
+        }
+
+        for epoch in 1..=MAX_EPOCH {
+            let observed = registry
+                .ingest_report(report("healthy", 1, 1, epoch))
+                .unwrap();
+            assert!(
+                observed.epoch == Some(epoch - 1),
+                "M8-S1: a fast member must not publish past the active-member meet"
+            );
+            registry
+                .ingest_report(report("healthy", 1, 2, epoch))
+                .unwrap();
+        }
+
+        let healthy = registry
+            .status("healthy", generation)
+            .unwrap()
+            .observation
+            .epoch;
+        let stalled = registry
+            .status("stalled", generation)
+            .unwrap()
+            .observation
+            .epoch;
+        assert!(
+            healthy == Some(MAX_EPOCH) && stalled == Some(0),
+            "M8-L1/COV-M8: healthy reaches MAX_EPOCH while the stalled scope remains zero"
+        );
+    }
+
+    #[test]
+    fn wrong_scope_generation_incarnation_and_version_cannot_advance_progress() {
+        let registry =
+            ScopedFrontiers::new([membership("a", 2, &[1]), membership("b", 2, &[2])]).unwrap();
+        registry.ingest_report(report("a", 2, 1, 5)).unwrap();
+        let mut wrong_incarnation = report("a", 2, 1, 99);
+        wrong_incarnation.incarnation = ShardIncarnation(0);
+        let mut wrong_version = report("a", 2, 1, 99);
+        wrong_version.version = FRONTIER_REPORT_VERSION + 1;
+        for invalid in [
+            report("unknown", 2, 1, 99),
+            report("b", 2, 1, 99),
+            report("a", 1, 1, 99),
+            wrong_incarnation,
+            wrong_version,
+        ] {
+            assert!(registry.ingest_report(invalid).is_err());
+        }
+        registry.ingest_report(report("a", 2, 1, 1)).unwrap();
+        assert_eq!(
+            registry
+                .common_frontier(&[("a", FrontierGeneration(2))])
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            registry
+                .common_frontier(&[("b", FrontierGeneration(2))])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn common_frontier_requires_one_exact_scope_and_generation() {
+        let registry = ScopedFrontiers::new([
+            membership("a", 1, &[1, 2]),
+            membership("b", 1, &[3]),
+            membership("empty", 1, &[]),
+        ])
+        .unwrap();
+        let generation = FrontierGeneration(1);
+        let joined = [("a", generation), ("a", generation)];
+        registry.ingest_report(report("a", 1, 1, 9)).unwrap();
+        assert_eq!(registry.common_frontier(&joined).unwrap(), None);
+        registry.ingest_report(report("a", 1, 2, 9)).unwrap();
+        registry.ingest_report(report("b", 1, 3, 9)).unwrap();
+        assert_eq!(registry.common_frontier(&joined).unwrap(), Some(9));
+        assert_eq!(
+            registry.common_frontier(&[("a", generation), ("b", generation)]),
+            Err(ScopedFrontierError::CrossScopeSnapshot)
+        );
+        assert_eq!(
+            registry.common_frontier(&[("a", generation), ("a", FrontierGeneration(2))]),
+            Err(ScopedFrontierError::CrossScopeSnapshot)
+        );
+        assert!(registry
+            .common_frontier(&[("a", FrontierGeneration(2))])
+            .is_err());
+        assert!(registry
+            .common_frontier(&[("unknown", generation)])
+            .is_err());
+        assert_eq!(
+            registry.common_frontier(&[]),
+            Err(ScopedFrontierError::MissingSnapshotScope)
+        );
+        assert_eq!(
+            registry.common_frontier(&[("empty", generation)]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn reconstruction_requires_fresh_reports_for_the_authoritative_generation() {
+        let old = ScopedFrontiers::new([membership("a", 1, &[1])]).unwrap();
+        old.ingest_report(report("a", 1, 1, 20)).unwrap();
+        let next = ScopedFrontiers::new([membership("a", 2, &[1, 2])]).unwrap();
+        assert!(next.ingest_report(report("a", 1, 1, 20)).is_err());
+        next.ingest_report(report("a", 2, 1, 20)).unwrap();
+        assert_eq!(
+            next.status("a", FrontierGeneration(2))
+                .unwrap()
+                .observation
+                .epoch,
+            None
+        );
+        next.ingest_report(report("a", 2, 2, 10)).unwrap();
+        assert_eq!(
+            next.status("a", FrontierGeneration(2))
+                .unwrap()
+                .observation
+                .epoch,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn configuration_rejects_ambiguous_and_unbounded_membership() {
+        assert!(matches!(
+            ScopedFrontiers::new([]),
+            Err(ScopedFrontierError::EmptyRegistry)
+        ));
+        assert!(matches!(
+            ScopedFrontiers::new([membership(" ", 1, &[1])]),
+            Err(ScopedFrontierError::InvalidScope)
+        ));
+        assert!(matches!(
+            ScopedFrontiers::new([membership(
+                &"a".repeat(MAX_FRONTIER_SCOPE_BYTES + 1),
+                1,
+                &[]
+            )]),
+            Err(ScopedFrontierError::InvalidScope)
+        ));
+        assert!(matches!(
+            ScopedFrontiers::new([membership("a", 1, &[1]), membership("a", 2, &[2])]),
+            Err(ScopedFrontierError::DuplicateScope)
+        ));
+        assert!(matches!(
+            ScopedFrontiers::new([membership("a", 1, &[1]), membership("b", 1, &[1])]),
+            Err(ScopedFrontierError::DuplicateShard(ShardId(1)))
+        ));
+        assert!(matches!(
+            ScopedFrontiers::new((0..=MAX_FRONTIER_SCOPES).map(|scope| membership(
+                &scope.to_string(),
+                1,
+                &[]
+            ))),
+            Err(ScopedFrontierError::Capacity)
+        ));
+    }
+
+    #[test]
+    fn total_shard_capacity_is_shared_across_scopes() {
+        let half = MAX_REGISTERED_SHARDS / 2;
+        let a: Vec<_> = (0..half as u64).collect();
+        let b: Vec<_> = (half as u64..=MAX_REGISTERED_SHARDS as u64).collect();
+        assert!(matches!(
+            ScopedFrontiers::new([membership("a", 1, &a), membership("b", 1, &b)]),
+            Err(ScopedFrontierError::Capacity)
+        ));
+    }
+
+    #[test]
+    fn epoch_zero_is_distinct_from_no_complete_frontier() {
+        let registry = ScopedFrontiers::new([membership("a", 1, &[1, 2])]).unwrap();
+        let identities = [("a", FrontierGeneration(1))];
+        assert_eq!(registry.common_frontier(&identities).unwrap(), None);
+        registry.ingest_report(report("a", 1, 1, 0)).unwrap();
+        assert_eq!(registry.common_frontier(&identities).unwrap(), None);
+        registry.ingest_report(report("a", 1, 2, 1)).unwrap();
+        assert_eq!(registry.common_frontier(&identities).unwrap(), Some(0));
     }
 }

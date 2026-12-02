@@ -24,6 +24,7 @@ done
 echo "==> Running helm lint on $CHART..."
 helm lint "$CHART"
 helm lint "$CHART" -f "$CHART/values-k3d-smoke.yaml"
+helm lint "$CHART" -f "$CHART/values-regional-cell.yaml"
 
 echo "==> Rendering Helm chart with full S3, HPA, compactor, ServiceMonitor, Grafana, and MinIO enabled..."
 RENDERED="$(mktemp)"
@@ -56,6 +57,32 @@ for required in \
   fi
 done
 echo "OK: Helm lint and manifest contract checks passed."
+
+REGIONAL_RENDERED="$(mktemp)"
+trap 'rm -f "$RENDERED" "$REGIONAL_RENDERED"' EXIT
+helm template rockstream "$CHART" -f "$CHART/values-regional-cell.yaml" > "$REGIONAL_RENDERED"
+for required in \
+  "replicas: 6" \
+  "replicas: 3" \
+  "minDomains: 3" \
+  "topologyKey: topology.kubernetes.io/zone" \
+  "whenUnsatisfiable: DoNotSchedule" \
+  "rockstream-regional-cell" \
+  "name: rockstream-objectstore"; do
+  if ! grep -Fq "$required" "$REGIONAL_RENDERED"; then
+    echo "FAIL: Regional-cell manifest missing required element: $required" >&2
+    exit 1
+  fi
+done
+if [ "$(grep -Fc 'minDomains: 3' "$REGIONAL_RENDERED")" -ne 3 ]; then
+  echo "FAIL: Regional-cell profile must hard-spread control, worker, and gateway pods." >&2
+  exit 1
+fi
+if grep -Fq 'kind: HorizontalPodAutoscaler' "$REGIONAL_RENDERED"; then
+  echo "FAIL: Regional-cell replica counts must remain inside the proposed profile." >&2
+  exit 1
+fi
+echo "OK: Regional-cell profile renders three-AZ hard-spread roles with fixed replica bounds."
 
 if [ "$RUN_K3D" -eq 0 ]; then
   exit 0

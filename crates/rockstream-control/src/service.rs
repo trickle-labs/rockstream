@@ -55,7 +55,7 @@ use rockstream_types::topology::{
 };
 
 use crate::audit::{AuditEvent, FileAuditLog};
-use crate::frontier::FrontierAggregator;
+use crate::frontier::{FrontierAggregator, ScopedFrontiers};
 use crate::management_store::{ManagementOperationStore, OperationStatus, OperationUpdate};
 use crate::migration::{
     MigrationPersistentStore, MigrationShard, MigrationStartupOutcome, MigrationStartupStatus,
@@ -942,6 +942,7 @@ pub struct ControlService {
     /// resumes within budget"). Absent by default (pre-v0.45.2 behavior:
     /// no frontier ingestion over the worker wire protocol at all).
     frontier: Option<Arc<FrontierAggregator>>,
+    scoped_frontiers: Option<Arc<ScopedFrontiers>>,
     /// Optional durable topology store for worker lifecycle persistence (v0.46).
     topology_store: Option<Arc<TopologyPersistentStore>>,
     /// Optional durable migration record store (v0.46).
@@ -984,6 +985,7 @@ impl ControlService {
             raft: None,
             shard_store: None,
             frontier: None,
+            scoped_frontiers: None,
             topology_store: None,
             migration_store: None,
             migration_recovery_donors: BTreeMap::new(),
@@ -1038,6 +1040,14 @@ impl ControlService {
     /// ingested and (when this node is leader) published (v0.45.2 M7-S4).
     pub fn with_frontier(mut self, frontier: Arc<FrontierAggregator>) -> Self {
         self.frontier = Some(frontier);
+        self
+    }
+
+    /// Attach explicitly configured independent ADR 0005 memberships.
+    /// Legacy scalar reports are rejected in this mode; combining it with
+    /// `with_frontier` is a startup error.
+    pub fn with_scoped_frontiers(mut self, frontiers: Arc<ScopedFrontiers>) -> Self {
+        self.scoped_frontiers = Some(frontiers);
         self
     }
 
@@ -1146,6 +1156,12 @@ impl ControlService {
     /// Returns a [`ControlServiceHandle`] which can be used to query the
     /// bound address and send a shutdown signal.
     pub async fn start(self, bind_addr: &str) -> io::Result<ControlServiceHandle> {
+        if self.frontier.is_some() && self.scoped_frontiers.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RS-8004: cannot combine scalar and scoped frontier aggregation",
+            ));
+        }
         let reloader = match self.internal_tls.as_ref() {
             Some(tls_cfg) if tls_cfg.is_enabled() => {
                 if !tls_cfg.client_auth_required {
@@ -1436,6 +1452,7 @@ impl ControlService {
             shard_store: self.shard_store.clone(),
             synced_epoch,
             frontier: self.frontier.clone(),
+            scoped_frontiers: self.scoped_frontiers.clone(),
             topology_store: self.topology_store.clone(),
             operation_store,
             drain_state: self.drain_state.clone(),
@@ -1537,6 +1554,7 @@ struct ConnectionContext {
     shard_store: Option<Arc<ShardPersistentStore>>,
     synced_epoch: Arc<AsyncMutex<Option<u64>>>,
     frontier: Option<Arc<FrontierAggregator>>,
+    scoped_frontiers: Option<Arc<ScopedFrontiers>>,
     topology_store: Option<Arc<TopologyPersistentStore>>,
     operation_store: Option<ManagementOperationStore>,
     drain_state: Arc<AsyncMutex<DrainState>>,
@@ -6544,6 +6562,7 @@ async fn handle_connection_stream<R, W>(
         shard_store,
         synced_epoch,
         frontier,
+        scoped_frontiers,
         topology_store,
         operation_store,
         drain_state,
@@ -8492,6 +8511,19 @@ async fn handle_connection_stream<R, W>(
                 send_message(&sender, &reply).await;
             }
             WorkerMessage::ReportShardFrontier { shard_id, epoch } => {
+                if scoped_frontiers.is_some() {
+                    send_message(
+                        &sender,
+                        &ControlMessage::OperationFailed {
+                            code: RS_8004.to_string(),
+                            message: "scalar frontier report rejected in scoped mode".to_owned(),
+                            next_steps: rockstream_types::error_code::next_steps(RS_8004)
+                                .to_string(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
                 if let Some(agg) = &frontier {
                     let authorized = connected_worker_id.is_some_and(|worker_id| {
                         shard_manager.get(shard_id).is_some_and(|lease| {
@@ -8594,6 +8626,43 @@ async fn handle_connection_stream<R, W>(
                         },
                     )
                     .await;
+                    continue;
+                }
+                if let Some(scopes) = &scoped_frontiers {
+                    if let Some(rft) = &raft {
+                        if rft.require_leader().is_err() {
+                            send_message(
+                                &sender,
+                                &ControlMessage::NotLeader {
+                                    current_leader: rft.current_leader(),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                    let reply = match scopes.ingest_report(report) {
+                        Ok(observation) => ControlMessage::ScopedFrontierObserved {
+                            scope: observation.scope,
+                            generation: observation.generation,
+                            epoch: observation.epoch,
+                        },
+                        Err(error) => ControlMessage::OperationFailed {
+                            code: RS_8004.to_string(),
+                            message: error.to_string(),
+                            next_steps: rockstream_types::error_code::next_steps(RS_8004)
+                                .to_string(),
+                        },
+                    };
+                    // Do not emit a global advance: old workers apply it to
+                    // exchange GC for every local shard, including other scopes.
+                    let reply = match &raft {
+                        Some(rft) if rft.require_leader().is_err() => ControlMessage::NotLeader {
+                            current_leader: rft.current_leader(),
+                        },
+                        _ => reply,
+                    };
+                    send_message(&sender, &reply).await;
                     continue;
                 }
                 if let Some(agg) = &frontier {
@@ -11106,6 +11175,146 @@ mod tests {
         assert_eq!(frontier.cluster_frontier().epoch, Some(42));
         assert!(manager.is_valid_writer(ShardId(42), lease.lease_token));
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn scoped_frontier_wire_replies_isolate_stalled_memberships() {
+        use rockstream_types::frontier::{
+            FrontierGeneration, FrontierMembership, MembershipFrontierReport, ShardIncarnation,
+        };
+
+        let generation = FrontierGeneration(1);
+        let scopes = Arc::new(
+            ScopedFrontiers::new([
+                FrontierMembership::new("db-a", generation)
+                    .with_active(ShardId(42), ShardIncarnation(1))
+                    .with_active(ShardId(43), ShardIncarnation(1)),
+                FrontierMembership::new("db-b", generation)
+                    .with_active(ShardId(44), ShardIncarnation(1))
+                    .with_active(ShardId(45), ShardIncarnation(1)),
+            ])
+            .unwrap(),
+        );
+        let handle = ControlService::new(TopologyCatalog::new())
+            .with_scoped_frontiers(scopes.clone())
+            .with_insecure_dev_mode()
+            .start("127.0.0.1:0")
+            .await
+            .unwrap();
+        let mut stream = TcpStream::connect(handle.addr).await.unwrap();
+        let registration = WorkerRegistration::new(
+            WorkerId(1),
+            NodeRole::Worker,
+            "127.0.0.1:9001",
+            CapacityHeadroom::FULL,
+        );
+        let _ = send_and_recv(&mut stream, &WorkerMessage::Register(registration)).await;
+        let mut tokens = BTreeMap::new();
+        for shard_id in [ShardId(42), ShardId(43), ShardId(44)] {
+            let reply = send_and_recv(
+                &mut stream,
+                &WorkerMessage::RequestShard {
+                    worker_id: WorkerId(1),
+                    shard_id,
+                },
+            )
+            .await;
+            match serde_json::from_str::<ControlMessage>(reply.trim()).unwrap() {
+                ControlMessage::ShardAssigned { lease, .. } => {
+                    tokens.insert(shard_id, lease.lease_token);
+                }
+                reply => panic!("expected ShardAssigned, got: {reply:?}"),
+            }
+        }
+        let legacy = WorkerMessage::ReportShardFrontier {
+            shard_id: ShardId(42),
+            epoch: 100,
+        };
+        let reply: ControlMessage =
+            serde_json::from_str(send_and_recv(&mut stream, &legacy).await.trim()).unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::OperationFailed { ref code, .. } if code == "RS-8004"
+        ));
+
+        let report = |scope: &str, shard_id: ShardId, epoch| WorkerMessage::ReportShardFrontierV2 {
+            report: MembershipFrontierReport::new(
+                scope,
+                generation,
+                shard_id,
+                ShardIncarnation(1),
+                tokens[&shard_id],
+                epoch,
+            ),
+        };
+        for (scope, shard, epoch, expected) in [
+            ("db-a", ShardId(42), 10, None),
+            ("db-b", ShardId(44), 2, None),
+            ("db-a", ShardId(43), 12, Some(10)),
+            ("db-a", ShardId(42), 15, Some(12)),
+        ] {
+            let request = report(scope, shard, epoch);
+            let reply: ControlMessage =
+                serde_json::from_str(send_and_recv(&mut stream, &request).await.trim()).unwrap();
+            match reply {
+                ControlMessage::ScopedFrontierObserved {
+                    scope: observed_scope,
+                    generation: observed_generation,
+                    epoch: observed_epoch,
+                } => {
+                    assert_eq!(observed_scope, scope);
+                    assert_eq!(observed_generation, generation);
+                    assert_eq!(observed_epoch, expected);
+                }
+                reply => panic!("expected ScopedFrontierObserved, got: {reply:?}"),
+            }
+        }
+        let wrong_scope = report("db-b", ShardId(42), 99);
+        let reply: ControlMessage =
+            serde_json::from_str(send_and_recv(&mut stream, &wrong_scope).await.trim()).unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::OperationFailed { ref code, .. } if code == "RS-8004"
+        ));
+        let wrong_lease = WorkerMessage::ReportShardFrontierV2 {
+            report: MembershipFrontierReport::new(
+                "db-a",
+                generation,
+                ShardId(43),
+                ShardIncarnation(1),
+                LeaseToken(tokens[&ShardId(43)].0 + 1),
+                99,
+            ),
+        };
+        let reply: ControlMessage =
+            serde_json::from_str(send_and_recv(&mut stream, &wrong_lease).await.trim()).unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::OperationFailed { ref code, .. } if code == "RS-8004"
+        ));
+        let a = scopes.status("db-a", generation).unwrap();
+        let b = scopes.status("db-b", generation).unwrap();
+        assert_eq!(a.observation.epoch, Some(12));
+        assert_eq!(a.blocking_shards, vec![ShardId(43)]);
+        assert_eq!(b.observation.epoch, None);
+        assert_eq!(b.blocking_shards, vec![ShardId(45)]);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn scoped_frontier_cannot_be_combined_with_scalar_mode() {
+        use rockstream_types::frontier::{FrontierGeneration, FrontierMembership};
+
+        let scopes = Arc::new(
+            ScopedFrontiers::new([FrontierMembership::new("db-a", FrontierGeneration(1))]).unwrap(),
+        );
+        let result = ControlService::new(TopologyCatalog::new())
+            .with_scoped_frontiers(scopes)
+            .with_frontier(Arc::new(FrontierAggregator::new()))
+            .with_insecure_dev_mode()
+            .start("127.0.0.1:0")
+            .await;
+        assert!(matches!(result, Err(error) if error.to_string().contains("RS-8004")));
     }
 
     #[tokio::test]
