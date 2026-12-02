@@ -699,7 +699,6 @@ mod tests {
     use super::*;
     use crate::error_code::{RS_2004, RS_2018};
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-    use base64::Engine as _;
 
     fn correlation_id() -> Uuid {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
