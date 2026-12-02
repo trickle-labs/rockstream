@@ -347,6 +347,49 @@ fn oidc_missing_configuration_fails_before_storage_or_listener_start() {
 }
 
 #[test]
+fn release_cli_rejects_whitespace_oidc_issuer_before_storage_or_listener_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tmp.path().join("gateway-storage");
+    let config_path = tmp.path().join("node.toml");
+    let mut node_config = NodeConfig::default();
+    node_config.auth.mode = "oidc".to_string();
+    node_config.auth.oidc_issuer = Some(" \t".to_string());
+    node_config.auth.oidc_audience = Some("rockstream".to_string());
+    node_config.auth.oidc_jwks_url = Some("https://issuer.example/jwks".to_string());
+    node_config.gateway.tls.cert_path = Some(PathBuf::from("gateway.pem"));
+    node_config.gateway.tls.key_path = Some(PathBuf::from("gateway-key.pem"));
+    std::fs::write(&config_path, toml::to_string(&node_config).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .args([
+            "start",
+            "--role",
+            "gateway",
+            "--storage",
+            storage.to_str().unwrap(),
+            "--listen",
+            "not-an-address",
+            "--auth",
+            "oidc",
+        ])
+        .env_remove("ROCKSTREAM_CONFIG")
+        .env("ROCKSTREAM_CONFIG", config_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        normalize_correlation_id(output.stderr),
+        "[RS-0002] config.invalid: Configuration error (detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) (correlation_id=<correlation_id> context=detail=OIDC requires auth.oidc_issuer, auth.oidc_audience, and auth.oidc_jwks_url) next_steps: Check configuration file and CLI flags.\n  next steps: Configure the issuer, audience, and JWKS endpoint before starting the gateway.\n"
+    );
+    assert!(
+        !storage.exists(),
+        "invalid OIDC config created gateway storage"
+    );
+}
+
+#[test]
 fn test_startup_log_contains_auth_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let opts = test_options(tmp.path().to_path_buf(), "off", None);
