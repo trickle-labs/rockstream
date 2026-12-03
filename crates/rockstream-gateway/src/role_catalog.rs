@@ -1,4 +1,4 @@
-//! In-memory role catalog (pg_authid-style) for SCRAM/MD5 authentication.
+//! Legacy in-memory role catalog for MD5 compatibility; SCRAM uses durable principals.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
