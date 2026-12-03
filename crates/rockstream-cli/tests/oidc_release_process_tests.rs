@@ -11122,7 +11122,7 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
         &pki,
         Some((minio_port, bucket)),
         true,
-        Some(operator),
+        Some(operator.clone()),
         true,
         false,
     )
@@ -11179,6 +11179,68 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
     assert_eq!(denial.code(), tonic::Code::NotFound);
     assert_eq!(denial.message(), "support artifact not found or expired");
 
+    let changed_grants_id = uuid::Uuid::new_v4().to_string();
+    let changed_grants = admin
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: operator.id.0,
+            expected_revision: operator.revision,
+            expected_grantor_revision: 1,
+            idempotency_key: changed_grants_id.clone(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Node {
+                    node_id: "worker-999".to_owned(),
+                })
+                .unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(changed_grants.operation_id, changed_grants_id);
+    assert_eq!(changed_grants.state, "succeeded");
+    assert_eq!(changed_grants.phase, "security_policy_committed");
+
+    let scope_denial = client
+        .download_support_artifact(DownloadSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            opaque_id: artifact_id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(scope_denial.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        scope_denial.message(),
+        "management action is not authorized"
+    );
+
+    let restored_grants_id = uuid::Uuid::new_v4().to_string();
+    let restored_grants = admin
+        .set_security_principal_grants(SetSecurityPrincipalGrantsRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            principal_id: operator.id.0,
+            expected_revision: operator.revision + 1,
+            expected_grantor_revision: 1,
+            idempotency_key: restored_grants_id.clone(),
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Cluster).unwrap(),
+            }],
+            scoped_grants: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(restored_grants.operation_id, restored_grants_id);
+    assert_eq!(restored_grants.state, "succeeded");
+    assert_eq!(restored_grants.phase, "security_policy_committed");
+
     let (content, expires_at_ms) = download_support_artifact(&mut client, &artifact_id).await;
     assert_eq!(String::from_utf8(content).unwrap(), expected_content);
     assert_eq!(expires_at_ms, artifact.expires_at_ms);
@@ -11227,6 +11289,54 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             before_state: AuditField::NotApplicable,
             after_state: AuditField::NotApplicable,
         }
+    );
+
+    let scope_denials = audits
+        .iter()
+        .filter(|record| {
+            record.action == SecurityAuditClass::AuthorizationDenial
+                && record.actor == AuditIdentity::Verified("principal:2".to_owned())
+                && record.target == AuditField::Known("SupportGenerate".to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(scope_denials.len(), 1);
+    let scope_denial = scope_denials[0];
+    let event_id = scope_denial
+        .event_id
+        .strip_prefix("management-denial-")
+        .expect("scope denial audit ID");
+    assert!(uuid::Uuid::parse_str(event_id).is_ok());
+    assert!(scope_denial.timestamp_ms > 0);
+    let mut normalized_scope_denial = (*scope_denial).clone();
+    normalized_scope_denial.event_id = "management-denial:<uuid>".to_owned();
+    normalized_scope_denial.timestamp_ms = 0;
+    assert_eq!(
+        normalized_scope_denial,
+        SecurityAuditRecord {
+            format_version: SECURITY_AUDIT_FORMAT_VERSION,
+            event_id: "management-denial:<uuid>".to_owned(),
+            timestamp_ms: 0,
+            actor: AuditIdentity::Verified("principal:2".to_owned()),
+            target: AuditField::Known("SupportGenerate".to_owned()),
+            scope: AuditField::Known(serde_json::to_string(&PolicyScope::Cluster).unwrap()),
+            action: SecurityAuditClass::AuthorizationDenial,
+            outcome: SecurityAuditOutcome::Denied,
+            correlation: AuditCorrelation::Unknown,
+            operation_id: AuditField::NotApplicable,
+            policy_revision: AuditField::Known(operator.revision + 1),
+            before_state: AuditField::NotApplicable,
+            after_state: AuditField::NotApplicable,
+        }
+    );
+    let mut expected_operator = operator;
+    expected_operator.revision += 2;
+    assert_eq!(
+        catalog
+            .get_security_principal(expected_operator.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        expected_operator
     );
 }
 
