@@ -830,6 +830,13 @@ M1–M7 do not model it. The release-process regression
 previously allowed assertion after a grant revision change and verifies the
 denial audit and principal state after restart.
 
+PR #596 (issue #304) assigns the registered `RS-2427` capacity classification
+to existing secret-store and worker-cache limit failures, and logs the
+secret-manager error's registered code. The boundary, exact-output, and
+`error_codes_match_secret_manager_error_kinds` regressions cover those
+diagnostics. Admission, cache accounting, rotation ordering, ownership, and
+durable writes are unchanged, so M1–M7 model transitions are unchanged.
+
 PR #477 (issue #302) adds management creation of scoped service principals.
 The request requires cluster grant-management authority, the reviewed grantor
 revision, and a canonical UUID bound to the request fingerprint; the durable
