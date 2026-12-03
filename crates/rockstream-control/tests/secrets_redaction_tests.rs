@@ -41,6 +41,10 @@ async fn secret_literal_is_absent_from_audit_and_metadata_artifacts() {
         )
         .await
         .unwrap();
+    store
+        .add_reference(0, "redacted", "src_kafka")
+        .await
+        .unwrap();
     let listing = store.list_secrets(0).await.unwrap();
     assert_eq!(listing.len(), 1);
     let created_at = listing[0].created_at;
@@ -55,6 +59,7 @@ async fn secret_literal_is_absent_from_audit_and_metadata_artifacts() {
             created_at,
             updated_at,
             version: 1,
+            consumer_references: vec!["src_kafka".to_string()],
         }]
     );
 

@@ -12799,6 +12799,11 @@ impl GatewayHandler {
                     Some(s.secret_type.to_string()),
                     Some(s.created_at.to_string()),
                     Some(s.updated_at.to_string()),
+                    Some(s.version.to_string()),
+                    Some(
+                        serde_json::to_string(&s.consumer_references)
+                            .expect("secret reference names are serializable"),
+                    ),
                 ]
             })
             .collect();
@@ -12809,6 +12814,8 @@ impl GatewayHandler {
                 "type".to_string(),
                 "created_at".to_string(),
                 "updated_at".to_string(),
+                "version".to_string(),
+                "consumer_references".to_string(),
             ],
             rows,
         })
