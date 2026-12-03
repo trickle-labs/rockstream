@@ -104,6 +104,47 @@ async fn test_protocol_3_2_negotiation_reply() {
 }
 
 #[tokio::test]
+async fn test_psql_18_sslrequest_then_fragmented_startup() {
+    let (addr, _handle) = start_test_server().await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+
+    socket
+        .write_all(&[0, 0, 0, 8, 4, 210, 22, 47])
+        .await
+        .unwrap();
+    let mut ssl_response = [0u8; 1];
+    socket.read_exact(&mut ssl_response).await.unwrap();
+    assert_eq!(ssl_response, [b'N']);
+
+    let params =
+        b"user\0rockstream\0database\0test\0_pq_.client_encoding\0utf8\0_pq_.protocol_version\x003.2\0\0";
+    let len = (8 + params.len()) as u32;
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&len.to_be_bytes());
+    startup.extend_from_slice(&196610u32.to_be_bytes());
+    startup.extend_from_slice(params);
+    socket.write_all(&startup[..4]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    socket.write_all(&startup[4..]).await.unwrap();
+
+    let mut negotiate_header = [0u8; 5];
+    socket.read_exact(&mut negotiate_header).await.unwrap();
+    assert_eq!(negotiate_header[0], b'v');
+    let negotiate_len = u32::from_be_bytes(negotiate_header[1..5].try_into().unwrap()) as usize;
+    let mut negotiate_body = vec![0u8; negotiate_len - 4];
+    socket.read_exact(&mut negotiate_body).await.unwrap();
+    let mut expected_body = Vec::new();
+    expected_body.extend_from_slice(&196608u32.to_be_bytes());
+    expected_body.extend_from_slice(&2u32.to_be_bytes());
+    expected_body.extend_from_slice(b"_pq_.client_encoding\0_pq_.protocol_version\0");
+    assert_eq!(negotiate_body, expected_body);
+
+    let mut authentication_ok = [0u8; 9];
+    socket.read_exact(&mut authentication_ok).await.unwrap();
+    assert_eq!(authentication_ok, [b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn test_protocol_3_0_handshake_unaffected() {
     let (addr, _handle) = start_test_server().await;
     let mut socket = TcpStream::connect(addr).await.unwrap();

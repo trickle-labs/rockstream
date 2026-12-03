@@ -17957,9 +17957,9 @@ async fn audit_tls_handshake_failure(handler: &GatewayHandler, reason: String) {
     }
 }
 
-async fn relay_negotiated_3_2_connection(
+async fn relay_startup_connection(
     mut client_socket: tokio::net::TcpStream,
-    full_msg: Vec<u8>,
+    initial_message: Vec<u8>,
     tls_acceptor_ref: Option<Arc<tokio_rustls::TlsAcceptor>>,
     factory_ref: Arc<GatewayHandlerFactory>,
     peer_addr: std::net::SocketAddr,
@@ -17999,7 +17999,7 @@ async fn relay_negotiated_3_2_connection(
         (res, factory_ref)
     });
 
-    if local_server.write_all(&full_msg).await.is_err() {
+    if local_server.write_all(&initial_message).await.is_err() {
         return;
     }
     if local_server.flush().await.is_err() {
@@ -18490,6 +18490,7 @@ impl GatewayServer {
                         }
 
                         let mut peek_buf = [0u8; 8];
+                        let mut startup_header_consumed = false;
                         if let Ok(8) = socket.peek(&mut peek_buf).await {
                             if tls_acceptor_ref.is_none() {
                                 // A modern libpq client probes with SSLRequest before its
@@ -18507,19 +18508,18 @@ impl GatewayServer {
                                 if peek_buf == [0, 0, 0, 8, 4, 210, 22, 47] {
                                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                     let mut ssl_req = [0u8; 8];
-                                    let declined = socket.read_exact(&mut ssl_req).await.is_ok()
-                                        && socket.write_all(b"N").await.is_ok()
-                                        && socket.flush().await.is_ok();
-                                    if declined {
-                                        // Re-peek: this is now either the client's real
-                                        // StartupMessage, or nothing (client hung up after
-                                        // 'N'). A failed peek leaves `peek_buf` holding the
-                                        // stale SSLRequest bytes, which no longer match a
-                                        // startup-packet shape below and fall through to
-                                        // `process_socket`, which handles EOF the same way
-                                        // it always did.
-                                        let _ = socket.peek(&mut peek_buf).await;
+                                    if socket.read_exact(&mut ssl_req).await.is_err()
+                                        || socket.write_all(b"N").await.is_err()
+                                        || socket.flush().await.is_err()
+                                    {
+                                        return;
                                     }
+                                    // libpq sends StartupMessage only after receiving 'N'. Read
+                                    // its header so TCP fragmentation cannot leave a stale peek.
+                                    if socket.read_exact(&mut peek_buf).await.is_err() {
+                                        return;
+                                    }
+                                    startup_header_consumed = true;
                                 }
                             }
                             if tls_acceptor_ref.is_none()
@@ -18542,7 +18542,13 @@ impl GatewayServer {
                                 if major == 3 && minor > 0 && (8..=100_000).contains(&msg_len) {
                                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                     let mut full_msg = vec![0u8; msg_len];
-                                    if socket.read_exact(&mut full_msg).await.is_ok() {
+                                    let full_msg_ready = if startup_header_consumed {
+                                        full_msg[..8].copy_from_slice(&peek_buf);
+                                        socket.read_exact(&mut full_msg[8..]).await.is_ok()
+                                    } else {
+                                        socket.read_exact(&mut full_msg).await.is_ok()
+                                    };
+                                    if full_msg_ready {
                                         // Parse _pq_.* parameters for NegotiateProtocolVersion ('v'),
                                         // recording each one's byte span so it can be stripped from
                                         // the relayed startup packet below — a real Postgres backend
@@ -18620,7 +18626,7 @@ impl GatewayServer {
                                         let new_len = full_msg.len() as u32;
                                         full_msg[0..4].copy_from_slice(&new_len.to_be_bytes());
 
-                                        relay_negotiated_3_2_connection(
+                                        relay_startup_connection(
                                             socket,
                                             full_msg,
                                             tls_acceptor_ref,
@@ -18630,7 +18636,21 @@ impl GatewayServer {
                                         .await;
                                         return;
                                     }
+                                    if startup_header_consumed {
+                                        return;
+                                    }
                                 }
+                            }
+                            if startup_header_consumed {
+                                relay_startup_connection(
+                                    socket,
+                                    peek_buf.to_vec(),
+                                    tls_acceptor_ref,
+                                    factory_ref,
+                                    peer_addr,
+                                )
+                                .await;
+                                return;
                             }
                         }
 
@@ -18757,6 +18777,7 @@ impl GatewayServer {
                             }
 
                             let mut peek_buf = [0u8; 8];
+                            let mut startup_header_consumed = false;
                             if let Ok(8) = socket.peek(&mut peek_buf).await {
                                 if tls_acceptor_ref.is_none() {
                                     // A modern libpq client probes with SSLRequest before its
@@ -18774,20 +18795,18 @@ impl GatewayServer {
                                     if peek_buf == [0, 0, 0, 8, 4, 210, 22, 47] {
                                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                         let mut ssl_req = [0u8; 8];
-                                        let declined =
-                                            socket.read_exact(&mut ssl_req).await.is_ok()
-                                                && socket.write_all(b"N").await.is_ok()
-                                                && socket.flush().await.is_ok();
-                                        if declined {
-                                            // Re-peek: this is now either the client's real
-                                            // StartupMessage, or nothing (client hung up after
-                                            // 'N'). A failed peek leaves `peek_buf` holding the
-                                            // stale SSLRequest bytes, which no longer match a
-                                            // startup-packet shape below and fall through to
-                                            // `process_socket`, which handles EOF the same way
-                                            // it always did.
-                                            let _ = socket.peek(&mut peek_buf).await;
+                                        if socket.read_exact(&mut ssl_req).await.is_err()
+                                            || socket.write_all(b"N").await.is_err()
+                                            || socket.flush().await.is_err()
+                                        {
+                                            return;
                                         }
+                                        // libpq sends StartupMessage only after receiving 'N'. Read
+                                        // its header so TCP fragmentation cannot leave a stale peek.
+                                        if socket.read_exact(&mut peek_buf).await.is_err() {
+                                            return;
+                                        }
+                                        startup_header_consumed = true;
                                     }
                                 }
                                 if tls_acceptor_ref.is_none()
@@ -18810,7 +18829,13 @@ impl GatewayServer {
                                     if major == 3 && minor > 0 && (8..=100_000).contains(&msg_len) {
                                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                         let mut full_msg = vec![0u8; msg_len];
-                                        if socket.read_exact(&mut full_msg).await.is_ok() {
+                                        let full_msg_ready = if startup_header_consumed {
+                                            full_msg[..8].copy_from_slice(&peek_buf);
+                                            socket.read_exact(&mut full_msg[8..]).await.is_ok()
+                                        } else {
+                                            socket.read_exact(&mut full_msg).await.is_ok()
+                                        };
+                                        if full_msg_ready {
                                             // Parse _pq_.* parameters for NegotiateProtocolVersion ('v'),
                                             // recording each one's byte span so it can be stripped from
                                             // the relayed startup packet below — a real Postgres backend
@@ -18890,7 +18915,7 @@ impl GatewayServer {
                                             let new_len = full_msg.len() as u32;
                                             full_msg[0..4].copy_from_slice(&new_len.to_be_bytes());
 
-                                            relay_negotiated_3_2_connection(
+                                            relay_startup_connection(
                                                 socket,
                                                 full_msg,
                                                 tls_acceptor_ref,
@@ -18900,7 +18925,21 @@ impl GatewayServer {
                                             .await;
                                             return;
                                         }
+                                        if startup_header_consumed {
+                                            return;
+                                        }
                                     }
+                                }
+                                if startup_header_consumed {
+                                    relay_startup_connection(
+                                        socket,
+                                        peek_buf.to_vec(),
+                                        tls_acceptor_ref,
+                                        factory_ref,
+                                        peer_addr,
+                                    )
+                                    .await;
+                                    return;
                                 }
                             }
 
