@@ -8510,6 +8510,59 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     .await
     .unwrap();
     let connection_task = tokio::spawn(connection);
+    let payload_limit = rockstream_types::secret::MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES;
+    let empty_password_payload_bytes = serde_json::to_vec(&std::collections::HashMap::from([(
+        "password".to_owned(),
+        String::new(),
+    )]))
+    .unwrap()
+    .len();
+    let exact_password = "x".repeat(payload_limit - empty_password_payload_bytes);
+    assert_eq!(
+        serde_json::to_vec(&std::collections::HashMap::from([(
+            "password".to_owned(),
+            exact_password.clone(),
+        )]))
+        .unwrap()
+        .len(),
+        payload_limit
+    );
+    client
+        .simple_query(&format!(
+            "CREATE SECRET payload_boundary (TYPE = 'postgres_role', PASSWORD = '{exact_password}')"
+        ))
+        .await
+        .unwrap();
+    let secrets_before_overflow =
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap());
+    assert!(secrets_before_overflow.iter().any(|row| row
+        .iter()
+        .flatten()
+        .any(|value| value == "payload_boundary")));
+    assert!(!secrets_before_overflow
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|value| value == &exact_password));
+    let overflow_password = "x".repeat(payload_limit - empty_password_payload_bytes + 1);
+    let error = client
+        .simple_query(&format!(
+            "CREATE SECRET payload_overflow (TYPE = 'postgres_role', PASSWORD = '{overflow_password}')"
+        ))
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.code().code(), "54000");
+    assert_eq!(
+        db_error.message(),
+        "[RS-2427] secret.capacity_exceeded: secret payload exceeds 1048576 serialized bytes. Next steps: remove unused secrets or references, then retry."
+    );
+    assert!(!error.to_string().contains(&overflow_password));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secrets_before_overflow
+    );
+    client.simple_query("SELECT 1").await.unwrap();
     client
         .simple_query(
             "CREATE SECRET pg_auth (TYPE = 'postgres_role', PASSWORD = 'rotation-fixture-value')",
