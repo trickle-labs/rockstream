@@ -4264,6 +4264,18 @@ impl v1::management_service_server::ManagementService for ManagementService {
                 .await?;
                 return Err(Status::not_found("support artifact not found or expired"));
             }
+            Err(ArtifactStoreError::TooLarge) => {
+                self.record_support_artifact_audit(
+                    &request,
+                    principal_id,
+                    policy_revision,
+                    SupportArtifactAudit::download_denial(&artifact_id, &artifact_scope),
+                )
+                .await?;
+                return Err(Status::resource_exhausted(
+                    "support artifact exceeds the 10 MiB limit",
+                ));
+            }
             Err(_) => return Err(Status::unavailable("support artifact store is unavailable")),
         };
         self.record_support_artifact_audit(

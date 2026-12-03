@@ -853,6 +853,11 @@ checks that replay leaves the complete deletion-correlated audit records
 unchanged. This security-catalog mutation does not change the coordinator,
 worker, lease, or epoch transitions modeled by M1–M7.
 
+PR #595 (issue #306) rejects an oversized support-artifact download using the
+ledger and object-store size before buffering the payload, then records the
+denial audit. This changes no artifact-generation, retention, expiry, or
+coordination transition, so M1–M7 remain unchanged.
+
 The authorized `SHOW SECRETS` metadata projection exposes the existing secret
 version and sorted, deduplicated source/sink consumer references. It reads
 durable metadata without changing secret writes, credential resolution,

@@ -14720,6 +14720,169 @@ async fn support_artifact_download_limit_holds_under_release_process_pressure() 
     );
 }
 
+#[tokio::test]
+async fn support_artifact_download_rejects_limit_plus_one_in_release_process() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    assert!(rockstream_test_support::docker_available());
+    let bucket = "rockstream-release-support-download-limit";
+    let (_minio, minio_port) = rockstream_test_support::minio::start_minio(bucket)
+        .await
+        .expect("MinIO is required for support-artifact limit qualification");
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("control-storage");
+    let pki = rockstream_test_support::pki::TestPki::generate();
+    let control_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_control_process(
+        temp.path(),
+        &storage,
+        control_address,
+        management_address,
+        &pki,
+        Some((minio_port, bucket)),
+        true,
+    )
+    .await;
+    wait_for_gateway(&mut process.0, control_address).await;
+    let mut client = wait_for_management_client(management_address, &pki).await;
+
+    let artifact_id = uuid::Uuid::new_v4().to_string();
+    let generated = client
+        .generate_support_artifact(GenerateSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            node_id: String::new(),
+            idempotency_key: artifact_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(generated.opaque_id, artifact_id);
+    let management_store = object_store::prefix::PrefixStore::new(
+        rockstream_test_support::minio::minio_object_store(minio_port, bucket),
+        "management",
+    );
+    let ledger_path = object_store::path::Path::from("control/support-artifacts/ledger.json");
+    let artifact_path = support_artifact_object_path(&management_store, &artifact_id).await;
+    let oversized_content = vec![b'x'; 10 * 1024 * 1024 + 1];
+    let mut ledger: serde_json::Value = serde_json::from_slice(
+        &management_store
+            .get(&ledger_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    ledger["artifacts"][&artifact_id]["size"] = serde_json::json!(oversized_content.len());
+    management_store
+        .put(&artifact_path, oversized_content.clone().into())
+        .await
+        .unwrap();
+    management_store
+        .put(&ledger_path, serde_json::to_vec(&ledger).unwrap().into())
+        .await
+        .unwrap();
+
+    let security_store: Arc<dyn ObjectStore> = Arc::new(object_store::prefix::PrefixStore::new(
+        rockstream_test_support::minio::minio_object_store(minio_port, bucket),
+        "gateway-shard",
+    ));
+    let catalog = DurableCatalogStore::recover(security_store, "gateway")
+        .await
+        .unwrap();
+    catalog.refresh().await.unwrap();
+    let audit_before = catalog.list_security_audit_records().await.unwrap();
+
+    let denial = client
+        .download_support_artifact(DownloadSupportArtifactRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            opaque_id: artifact_id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denial.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(
+        denial.message(),
+        "support artifact exceeds the 10 MiB limit"
+    );
+    catalog.refresh().await.unwrap();
+    let audit_after = catalog.list_security_audit_records().await.unwrap();
+    assert_eq!(&audit_after[..audit_before.len()], audit_before.as_slice());
+    let audit_delta = &audit_after[audit_before.len()..];
+    assert_eq!(audit_delta.len(), 1);
+    let target = AuditField::Known(format!("support-artifact:{artifact_id}"));
+    let artifact_denial = audit_delta
+        .iter()
+        .find(|record| record.target == target)
+        .unwrap();
+    assert!(artifact_denial.event_id.starts_with("support-artifact-"));
+    assert!(artifact_denial.timestamp_ms > 0);
+    assert_eq!(
+        artifact_denial,
+        &SecurityAuditRecord {
+            format_version: SECURITY_AUDIT_FORMAT_VERSION,
+            event_id: artifact_denial.event_id.clone(),
+            timestamp_ms: artifact_denial.timestamp_ms,
+            actor: AuditIdentity::Verified("principal:1".to_owned()),
+            target,
+            scope: AuditField::Known(
+                serde_json::to_string(&PolicyScope::Artifact {
+                    opaque_id: artifact_id.clone(),
+                })
+                .unwrap()
+            ),
+            action: SecurityAuditClass::AuthorizationDenial,
+            outcome: SecurityAuditOutcome::Denied,
+            correlation: AuditCorrelation::Unknown,
+            operation_id: AuditField::NotApplicable,
+            policy_revision: AuditField::Known(1),
+            before_state: AuditField::NotApplicable,
+            after_state: AuditField::NotApplicable,
+        }
+    );
+    assert!(process.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        client
+            .get_cluster_status(GetClusterStatusRequest {
+                protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &management_store
+                .get(&ledger_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap(),
+        ledger
+    );
+    assert_eq!(
+        management_store
+            .get(&artifact_path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        oversized_content.as_slice()
+    );
+
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn wrong_node_registration_fails_closed_when_audit_storage_is_unavailable() {
