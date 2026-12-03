@@ -8420,7 +8420,11 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     let storage = temp.path().join("node-storage");
     let shard_dir = storage.join("gateway-shard");
     std::fs::create_dir_all(&shard_dir).unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
     let mut principal = scram_principal();
+    principal.login_methods.push(LoginMethod::Mtls {
+        certificate_sha256: certificate_sha256(&pki.cli_cert_path),
+    });
     principal.preset_grants.push(ScopedPresetGrant {
         preset: PermissionPreset::Builder,
         scope: PolicyScope::Namespace {
@@ -9238,6 +9242,66 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         Some(&serde_json::json!({"command_tag": "ALTER SECRET", "rows": 0}))
     );
     assert!(!serde_json::to_string(operation.request().unwrap())
+        .unwrap()
+        .contains("rotated-fixture-value"));
+
+    let control_working_dir = temp.path().join("rotation-status-control");
+    std::fs::create_dir_all(&control_working_dir).unwrap();
+    let control_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut control_process = start_control_process_with_operator(
+        &control_working_dir,
+        &storage,
+        control_address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        false,
+        true,
+    )
+    .await;
+    wait_for_gateway(&mut control_process.0, control_address).await;
+    let mut management = wait_for_management_client(management_address, &pki).await;
+    let response = management
+        .get_operation(GetOperationRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            operation_id: rotation_id.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(&response.observed_at).is_ok());
+    assert_eq!(response.source_version, "management-operation-records:v1");
+    let mut public_operation = response
+        .operation
+        .expect("authorized actor can query secret-rotation status");
+    assert!(chrono::DateTime::parse_from_rfc3339(&public_operation.started_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&public_operation.updated_at).is_ok());
+    public_operation.started_at = "<timestamp>".to_owned();
+    public_operation.updated_at = "<timestamp>".to_owned();
+    assert_eq!(
+        public_operation,
+        ManagementWireOperation {
+            operation_id: rotation_id.to_owned(),
+            kind: "secret_rotation".to_owned(),
+            state: "succeeded".to_owned(),
+            started_at: "<timestamp>".to_owned(),
+            updated_at: "<timestamp>".to_owned(),
+            progress: "100%".to_owned(),
+            phase: "secret_rotation_committed".to_owned(),
+            error_code: String::new(),
+            next_steps: Vec::new(),
+            source_version: format!("operation-record:{MANAGEMENT_OPERATION_RECORD_VERSION}"),
+            result_json: r#"{"command_tag":"ALTER SECRET","rows":0}"#.to_owned(),
+        }
+    );
+    assert!(!serde_json::to_string(&public_operation)
         .unwrap()
         .contains("rotated-fixture-value"));
 }
