@@ -163,7 +163,7 @@ async fn serve_jwks_with_expired_refresh_failure(listener: TcpListener) {
         let _ = stream.read(&mut request).await.unwrap();
         if request_index == 1 {
             stream
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
             continue;
@@ -7552,7 +7552,7 @@ async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_
     assert_eq!(refresh_error.as_db_error().unwrap().code().code(), "28000");
     assert_eq!(
         refresh_error.as_db_error().unwrap().message(),
-        "[RS-2400] auth.unauthenticated: OIDC JWKS request failed. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+        "[RS-2400] auth.unauthenticated: OIDC JWKS endpoint returned an unsuccessful status. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
     );
 
     let mut recovered_login = tokio_postgres::Config::new();
