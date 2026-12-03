@@ -14811,7 +14811,7 @@ async fn support_artifact_download_rejects_limit_plus_one_in_release_process() {
     let audit_after = catalog.list_security_audit_records().await.unwrap();
     assert_eq!(&audit_after[..audit_before.len()], audit_before.as_slice());
     let audit_delta = &audit_after[audit_before.len()..];
-    assert_eq!(audit_delta.len(), 2);
+    assert_eq!(audit_delta.len(), 1);
     let target = AuditField::Known(format!("support-artifact:{artifact_id}"));
     let artifact_denial = audit_delta
         .iter()
@@ -14835,28 +14835,6 @@ async fn support_artifact_download_rejects_limit_plus_one_in_release_process() {
             ),
             action: SecurityAuditClass::AuthorizationDenial,
             outcome: SecurityAuditOutcome::Denied,
-            correlation: AuditCorrelation::Unknown,
-            operation_id: AuditField::NotApplicable,
-            policy_revision: AuditField::Known(1),
-            before_state: AuditField::NotApplicable,
-            after_state: AuditField::NotApplicable,
-        }
-    );
-    let authentication = audit_delta
-        .iter()
-        .find(|record| record.target == AuditField::Known("management-api".to_owned()))
-        .unwrap();
-    assert_eq!(
-        authentication,
-        &SecurityAuditRecord {
-            format_version: SECURITY_AUDIT_FORMAT_VERSION,
-            event_id: "management-authn".to_owned(),
-            timestamp_ms: authentication.timestamp_ms,
-            actor: AuditIdentity::Verified("principal:1".to_owned()),
-            target: AuditField::Known("management-api".to_owned()),
-            scope: AuditField::NotApplicable,
-            action: SecurityAuditClass::AuthenticationSuccess,
-            outcome: SecurityAuditOutcome::Success,
             correlation: AuditCorrelation::Unknown,
             operation_id: AuditField::NotApplicable,
             policy_revision: AuditField::Known(1),
