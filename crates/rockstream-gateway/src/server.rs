@@ -17957,9 +17957,9 @@ async fn audit_tls_handshake_failure(handler: &GatewayHandler, reason: String) {
     }
 }
 
-async fn relay_negotiated_3_2_connection(
+async fn relay_startup_connection(
     mut client_socket: tokio::net::TcpStream,
-    full_msg: Vec<u8>,
+    initial_message: Vec<u8>,
     tls_acceptor_ref: Option<Arc<tokio_rustls::TlsAcceptor>>,
     factory_ref: Arc<GatewayHandlerFactory>,
     peer_addr: std::net::SocketAddr,
@@ -17999,7 +17999,7 @@ async fn relay_negotiated_3_2_connection(
         (res, factory_ref)
     });
 
-    if local_server.write_all(&full_msg).await.is_err() {
+    if local_server.write_all(&initial_message).await.is_err() {
         return;
     }
     if local_server.flush().await.is_err() {
@@ -18490,7 +18490,38 @@ impl GatewayServer {
                         }
 
                         let mut peek_buf = [0u8; 8];
+                        let mut startup_header_consumed = false;
                         if let Ok(8) = socket.peek(&mut peek_buf).await {
+                            if tls_acceptor_ref.is_none() {
+                                // A modern libpq client probes with SSLRequest before its
+                                // real StartupMessage even on a plaintext connection
+                                // (`sslmode=prefer` is the default). The grease-detection
+                                // block below only ever inspected the *first* thing on the
+                                // wire, so whenever that was an SSLRequest, grease detection
+                                // never ran and the client's real StartupMessage — still
+                                // carrying the `_pq_.` probe — went straight into
+                                // `pgwire::tokio::process_socket` below, which cannot parse
+                                // `_pq_.` parameters and silently closed the connection.
+                                // Decline the SSLRequest ourselves so we can inspect what
+                                // follows it too, exactly as we already do when a client
+                                // skips SSLRequest and sends its StartupMessage directly.
+                                if peek_buf == [0, 0, 0, 8, 4, 210, 22, 47] {
+                                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                    let mut ssl_req = [0u8; 8];
+                                    if socket.read_exact(&mut ssl_req).await.is_err()
+                                        || socket.write_all(b"N").await.is_err()
+                                        || socket.flush().await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    // libpq sends StartupMessage only after receiving 'N'. Read
+                                    // its header so TCP fragmentation cannot leave a stale peek.
+                                    if socket.read_exact(&mut peek_buf).await.is_err() {
+                                        return;
+                                    }
+                                    startup_header_consumed = true;
+                                }
+                            }
                             if tls_acceptor_ref.is_none()
                                 && peek_buf != [0, 0, 0, 8, 4, 210, 22, 47]
                             {
@@ -18511,9 +18542,24 @@ impl GatewayServer {
                                 if major == 3 && minor > 0 && (8..=100_000).contains(&msg_len) {
                                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                     let mut full_msg = vec![0u8; msg_len];
-                                    if socket.read_exact(&mut full_msg).await.is_ok() {
-                                        // Parse _pq_.* parameters for NegotiateProtocolVersion ('v')
+                                    let full_msg_ready = if startup_header_consumed {
+                                        full_msg[..8].copy_from_slice(&peek_buf);
+                                        socket.read_exact(&mut full_msg[8..]).await.is_ok()
+                                    } else {
+                                        socket.read_exact(&mut full_msg).await.is_ok()
+                                    };
+                                    if full_msg_ready {
+                                        // Parse _pq_.* parameters for NegotiateProtocolVersion ('v'),
+                                        // recording each one's byte span so it can be stripped from
+                                        // the relayed startup packet below — a real Postgres backend
+                                        // recognises and discards `_pq_.` keys rather than forwarding
+                                        // them as regular connection parameters, and the underlying
+                                        // `pgwire` crate has no notion of them at all: relaying them
+                                        // unstripped causes it to reject the startup packet, which is
+                                        // why a `psql`/libpq client that sends this protocol-version
+                                        // "grease" probe used to see the connection silently closed.
                                         let mut pq_options = Vec::new();
+                                        let mut strip_spans: Vec<(usize, usize)> = Vec::new();
                                         let mut idx = 8;
                                         while idx < full_msg.len() {
                                             let key_start = idx;
@@ -18538,12 +18584,21 @@ impl GatewayServer {
                                             }
                                             if key.starts_with("_pq_.") {
                                                 pq_options.push(key);
+                                                strip_spans.push((key_start, idx));
                                             }
                                         }
 
                                         // Send NegotiateProtocolVersion ('v') specifying minor version 0
                                         let mut payload = Vec::new();
-                                        payload.extend_from_slice(&0u32.to_be_bytes()); // minor ver 0
+                                        // NegotiateProtocolVersion's Int32 encodes the full
+                                        // negotiated protocol version as (major << 16 | minor) —
+                                        // the same packed encoding used in StartupMessage's own
+                                        // version field — not the bare minor number alone. Sending
+                                        // a bare `0` here decodes on the client side as major=0,
+                                        // which real libpq rejects as "downgrade to pre-3.0
+                                        // protocol version" (confirmed against the error strings
+                                        // in libpq.so): the fix is to send the packed 3.0 value.
+                                        payload.extend_from_slice(&196608u32.to_be_bytes());
                                         payload.extend_from_slice(
                                             &(pq_options.len() as u32).to_be_bytes(),
                                         );
@@ -18560,10 +18615,18 @@ impl GatewayServer {
                                         let _ = socket.write_all(&neg_msg).await;
                                         let _ = socket.flush().await;
 
-                                        // Downgrade requested version in full_msg to 196608 (3.0)
+                                        // Strip the `_pq_.` parameter spans (highest offset first, so
+                                        // earlier recorded offsets stay valid) before relaying, then
+                                        // downgrade the version field to 196608 (3.0) and fix up the
+                                        // packet's length prefix now that bytes may have been removed.
+                                        for (start, end) in strip_spans.into_iter().rev() {
+                                            full_msg.drain(start..end);
+                                        }
                                         full_msg[4..8].copy_from_slice(&196608u32.to_be_bytes());
+                                        let new_len = full_msg.len() as u32;
+                                        full_msg[0..4].copy_from_slice(&new_len.to_be_bytes());
 
-                                        relay_negotiated_3_2_connection(
+                                        relay_startup_connection(
                                             socket,
                                             full_msg,
                                             tls_acceptor_ref,
@@ -18573,7 +18636,21 @@ impl GatewayServer {
                                         .await;
                                         return;
                                     }
+                                    if startup_header_consumed {
+                                        return;
+                                    }
                                 }
+                            }
+                            if startup_header_consumed {
+                                relay_startup_connection(
+                                    socket,
+                                    peek_buf.to_vec(),
+                                    tls_acceptor_ref,
+                                    factory_ref,
+                                    peer_addr,
+                                )
+                                .await;
+                                return;
                             }
                         }
 
@@ -18700,7 +18777,38 @@ impl GatewayServer {
                             }
 
                             let mut peek_buf = [0u8; 8];
+                            let mut startup_header_consumed = false;
                             if let Ok(8) = socket.peek(&mut peek_buf).await {
+                                if tls_acceptor_ref.is_none() {
+                                    // A modern libpq client probes with SSLRequest before its
+                                    // real StartupMessage even on a plaintext connection
+                                    // (`sslmode=prefer` is the default). The grease-detection
+                                    // block below only ever inspected the *first* thing on the
+                                    // wire, so whenever that was an SSLRequest, grease detection
+                                    // never ran and the client's real StartupMessage — still
+                                    // carrying the `_pq_.` probe — went straight into
+                                    // `pgwire::tokio::process_socket` below, which cannot parse
+                                    // `_pq_.` parameters and silently closed the connection.
+                                    // Decline the SSLRequest ourselves so we can inspect what
+                                    // follows it too, exactly as we already do when a client
+                                    // skips SSLRequest and sends its StartupMessage directly.
+                                    if peek_buf == [0, 0, 0, 8, 4, 210, 22, 47] {
+                                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                        let mut ssl_req = [0u8; 8];
+                                        if socket.read_exact(&mut ssl_req).await.is_err()
+                                            || socket.write_all(b"N").await.is_err()
+                                            || socket.flush().await.is_err()
+                                        {
+                                            return;
+                                        }
+                                        // libpq sends StartupMessage only after receiving 'N'. Read
+                                        // its header so TCP fragmentation cannot leave a stale peek.
+                                        if socket.read_exact(&mut peek_buf).await.is_err() {
+                                            return;
+                                        }
+                                        startup_header_consumed = true;
+                                    }
+                                }
                                 if tls_acceptor_ref.is_none()
                                     && peek_buf != [0, 0, 0, 8, 4, 210, 22, 47]
                                 {
@@ -18721,9 +18829,24 @@ impl GatewayServer {
                                     if major == 3 && minor > 0 && (8..=100_000).contains(&msg_len) {
                                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                                         let mut full_msg = vec![0u8; msg_len];
-                                        if socket.read_exact(&mut full_msg).await.is_ok() {
-                                            // Parse _pq_.* parameters for NegotiateProtocolVersion ('v')
+                                        let full_msg_ready = if startup_header_consumed {
+                                            full_msg[..8].copy_from_slice(&peek_buf);
+                                            socket.read_exact(&mut full_msg[8..]).await.is_ok()
+                                        } else {
+                                            socket.read_exact(&mut full_msg).await.is_ok()
+                                        };
+                                        if full_msg_ready {
+                                            // Parse _pq_.* parameters for NegotiateProtocolVersion ('v'),
+                                            // recording each one's byte span so it can be stripped from
+                                            // the relayed startup packet below — a real Postgres backend
+                                            // recognises and discards `_pq_.` keys rather than forwarding
+                                            // them as regular connection parameters, and the underlying
+                                            // `pgwire` crate has no notion of them at all: relaying them
+                                            // unstripped causes it to reject the startup packet, which is
+                                            // why a `psql`/libpq client that sends this protocol-version
+                                            // "grease" probe used to see the connection silently closed.
                                             let mut pq_options = Vec::new();
+                                            let mut strip_spans: Vec<(usize, usize)> = Vec::new();
                                             let mut idx = 8;
                                             while idx < full_msg.len() {
                                                 let key_start = idx;
@@ -18749,12 +18872,21 @@ impl GatewayServer {
                                                 }
                                                 if key.starts_with("_pq_.") {
                                                     pq_options.push(key);
+                                                    strip_spans.push((key_start, idx));
                                                 }
                                             }
 
                                             // Send NegotiateProtocolVersion ('v') specifying minor version 0
                                             let mut payload = Vec::new();
-                                            payload.extend_from_slice(&0u32.to_be_bytes()); // minor ver 0
+                                            // NegotiateProtocolVersion's Int32 encodes the full
+                                            // negotiated protocol version as (major << 16 | minor) —
+                                            // the same packed encoding used in StartupMessage's own
+                                            // version field — not the bare minor number alone. Sending
+                                            // a bare `0` here decodes on the client side as major=0,
+                                            // which real libpq rejects as "downgrade to pre-3.0
+                                            // protocol version" (confirmed against the error strings
+                                            // in libpq.so): the fix is to send the packed 3.0 value.
+                                            payload.extend_from_slice(&196608u32.to_be_bytes());
                                             payload.extend_from_slice(
                                                 &(pq_options.len() as u32).to_be_bytes(),
                                             );
@@ -18771,11 +18903,19 @@ impl GatewayServer {
                                             let _ = socket.write_all(&neg_msg).await;
                                             let _ = socket.flush().await;
 
-                                            // Downgrade requested version in full_msg to 196608 (3.0)
+                                            // Strip the `_pq_.` parameter spans (highest offset first, so
+                                            // earlier recorded offsets stay valid) before relaying, then
+                                            // downgrade the version field to 196608 (3.0) and fix up the
+                                            // packet's length prefix now that bytes may have been removed.
+                                            for (start, end) in strip_spans.into_iter().rev() {
+                                                full_msg.drain(start..end);
+                                            }
                                             full_msg[4..8]
                                                 .copy_from_slice(&196608u32.to_be_bytes());
+                                            let new_len = full_msg.len() as u32;
+                                            full_msg[0..4].copy_from_slice(&new_len.to_be_bytes());
 
-                                            relay_negotiated_3_2_connection(
+                                            relay_startup_connection(
                                                 socket,
                                                 full_msg,
                                                 tls_acceptor_ref,
@@ -18785,7 +18925,21 @@ impl GatewayServer {
                                             .await;
                                             return;
                                         }
+                                        if startup_header_consumed {
+                                            return;
+                                        }
                                     }
+                                }
+                                if startup_header_consumed {
+                                    relay_startup_connection(
+                                        socket,
+                                        peek_buf.to_vec(),
+                                        tls_acceptor_ref,
+                                        factory_ref,
+                                        peer_addr,
+                                    )
+                                    .await;
+                                    return;
                                 }
                             }
 
@@ -24388,7 +24542,16 @@ fn parse_create_view_query(q: &str) -> Option<String> {
     let after_lower = &ql[name_start..];
     let as_pos_in_after = find_as_separator(after_lower)?;
     // Skip the leading space (1) + "as" (2) = 3 bytes, then trim surrounding whitespace.
-    Some(q[name_start + as_pos_in_after + 3..].trim().to_string())
+    let query = q[name_start + as_pos_in_after + 3..].trim();
+    // Strip a trailing statement-terminating `;`, if present. Without this, the
+    // semicolon becomes part of the *stored* view SQL, and `inline_view_dependencies`
+    // later embeds that stored text verbatim inside a subquery — e.g. a view that
+    // joins against another view gets compiled as `JOIN (SELECT ... GROUP BY x;) v
+    // ON ...`, a stray `;` stranded inside the parentheses that the SQL parser
+    // rejects. A trailing `;` is a statement separator, never part of the SELECT
+    // itself, so it must never be persisted as part of a view's definition.
+    let query = query.strip_suffix(';').unwrap_or(query).trim_end();
+    Some(query.to_string())
 }
 
 #[derive(Default)]
