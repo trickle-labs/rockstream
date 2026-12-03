@@ -155,6 +155,33 @@ async fn serve_jwks(listener: TcpListener, requests: usize, transient_failures: 
     }
 }
 
+async fn serve_jwks_with_expired_refresh_failure(listener: TcpListener) {
+    let body = TEST_JWKS.as_bytes();
+    for request_index in 0..3 {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = stream.read(&mut request).await.unwrap();
+        if request_index == 1 {
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            continue;
+        }
+        let cache_control = if request_index == 0 {
+            "Cache-Control: max-age=1\r\n"
+        } else {
+            ""
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cache_control}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+    }
+}
+
 async fn serve_chunked_oversized_jwks(listener: TcpListener) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut request = [0; 2048];
@@ -7444,6 +7471,211 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
     assert!(!serialized_audit.contains(&oversized_token));
     assert!(!serialized_audit.contains(&wrong_algorithm_token));
     assert!(!serialized_audit.contains(FUTURE_NBF_TOKEN));
+}
+
+#[tokio::test]
+async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_process() {
+    let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("node-storage");
+    let shard_dir = storage.join("gateway-shard");
+    let mut administrator = oidc_bootstrap_administrator();
+    administrator.login_methods = vec![LoginMethod::Oidc {
+        issuer: "https://issuer.example".to_string(),
+        subject: "alice".to_string(),
+    }];
+    let principal_file = temp.path().join("administrator.json");
+    std::fs::write(&principal_file, serde_json::to_vec(&administrator).unwrap()).unwrap();
+    let bootstrap = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .arg("--json")
+        .arg("security")
+        .arg("preprovision-admin")
+        .arg("--storage")
+        .arg(&storage)
+        .arg("--layout")
+        .arg("gateway")
+        .arg("--principal-file")
+        .arg(&principal_file)
+        .arg("--operation-id")
+        .arg("1")
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(
+        bootstrap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bootstrap.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(bootstrap.stdout).unwrap(),
+        "{\n  \"principal_id\": 1,\n  \"catalog_revision\": 1\n}\n"
+    );
+
+    let mut tls_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    tls_params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let tls_key = rcgen::KeyPair::generate().unwrap();
+    let tls_cert = tls_params.self_signed(&tls_key).unwrap();
+    let cert_path = temp.path().join("gateway.pem");
+    let key_path = temp.path().join("gateway-key.pem");
+    std::fs::write(&cert_path, tls_cert.pem()).unwrap();
+    std::fs::write(&key_path, tls_key.serialize_pem()).unwrap();
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jwks_addr = jwks_listener.local_addr().unwrap();
+    let jwks_url = format!("http://{jwks_addr}/jwks");
+    let jwks_task = tokio::spawn(serve_jwks_with_expired_refresh_failure(jwks_listener));
+    let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut process = start_gateway_process(
+        temp.path(),
+        &storage,
+        address,
+        &cert_path,
+        &key_path,
+        "oidc",
+        None,
+        "https://issuer.example",
+        "rockstream",
+        &jwks_url,
+    );
+    wait_for_gateway(&mut process.0, address).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(tls_cert.der().clone()).unwrap();
+    let client_tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let refresh_error = oidc_authentication_error(address.port(), VALID_TOKEN, &client_tls).await;
+    assert_eq!(refresh_error.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        refresh_error.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: OIDC JWKS request failed. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+
+    let mut recovered_login = tokio_postgres::Config::new();
+    recovered_login
+        .host("127.0.0.1")
+        .port(address.port())
+        .user("alice")
+        .password(VALID_TOKEN)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (recovered_client, recovered_connection) = recovered_login
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(client_tls))
+        .await
+        .expect("valid OIDC login should recover after JWKS refresh succeeds");
+    let recovered_connection_task = tokio::spawn(recovered_connection);
+    let rows = recovered_client
+        .query("SELECT 1 AS value", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        vec![1i64]
+    );
+    drop(recovered_client);
+    recovered_connection_task.abort();
+    jwks_task.await.unwrap();
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+
+    let store =
+        rockstream_storage::build_runtime_object_store(&shard_dir, "gateway-shard").unwrap();
+    let recovered = DurableCatalogStore::recover(store, "gateway")
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.list_security_principals().await.unwrap(),
+        vec![administrator.clone()]
+    );
+    let records = recovered.list_security_audit_records().await.unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0],
+        expected_bootstrap_audit(&administrator, 1, records[0].timestamp_ms)
+    );
+    assert!(records[0].timestamp_ms > 0);
+    let refresh_failure = &records[1];
+    assert_eq!(
+        refresh_failure.format_version,
+        SECURITY_AUDIT_FORMAT_VERSION
+    );
+    assert!(refresh_failure.event_id.starts_with("gateway-authn-"));
+    assert_eq!(refresh_failure.event_id.len(), "gateway-authn-".len() + 32);
+    assert!(
+        refresh_failure.event_id["gateway-authn-".len()..]
+            .chars()
+            .all(|digit| digit.is_ascii_hexdigit())
+    );
+    assert!(refresh_failure.timestamp_ms > 0);
+    assert_eq!(refresh_failure.actor, AuditIdentity::Unknown);
+    assert_eq!(refresh_failure.target, AuditField::Unknown);
+    assert_eq!(refresh_failure.scope, AuditField::NotApplicable);
+    assert_eq!(
+        refresh_failure.action,
+        SecurityAuditClass::AuthenticationFailure
+    );
+    assert_eq!(refresh_failure.outcome, SecurityAuditOutcome::Failure);
+    assert!(matches!(
+        &refresh_failure.correlation,
+        AuditCorrelation::Observed(value) if !value.is_empty()
+    ));
+    assert_eq!(refresh_failure.operation_id, AuditField::NotApplicable);
+    assert_eq!(refresh_failure.policy_revision, AuditField::Unknown);
+    assert_eq!(refresh_failure.before_state, AuditField::NotApplicable);
+    assert_eq!(refresh_failure.after_state, AuditField::NotApplicable);
+    let recovered_login = &records[2];
+    assert!(recovered_login.event_id.starts_with("gateway-authn-"));
+    assert_eq!(recovered_login.event_id.len(), "gateway-authn-".len() + 32);
+    assert!(
+        recovered_login.event_id["gateway-authn-".len()..]
+            .chars()
+            .all(|digit| digit.is_ascii_hexdigit())
+    );
+    assert_eq!(
+        recovered_login.format_version,
+        SECURITY_AUDIT_FORMAT_VERSION
+    );
+    assert!(recovered_login.timestamp_ms > 0);
+    assert!(recovered_login.timestamp_ms >= refresh_failure.timestamp_ms);
+    assert_eq!(
+        recovered_login.actor,
+        AuditIdentity::Verified(
+            rockstream_gateway::auth::Principal::Oidc {
+                issuer: "https://issuer.example".to_string(),
+                sub: "alice".to_string(),
+            }
+            .actor()
+        )
+    );
+    assert_eq!(
+        recovered_login.target,
+        AuditField::Known("principal:1".to_string())
+    );
+    assert_eq!(recovered_login.scope, AuditField::NotApplicable);
+    assert_eq!(
+        recovered_login.action,
+        SecurityAuditClass::AuthenticationSuccess
+    );
+    assert_eq!(recovered_login.outcome, SecurityAuditOutcome::Success);
+    assert!(matches!(
+        &recovered_login.correlation,
+        AuditCorrelation::Observed(value) if !value.is_empty()
+    ));
+    assert_eq!(recovered_login.operation_id, AuditField::NotApplicable);
+    assert_eq!(recovered_login.policy_revision, AuditField::Known(1));
+    assert_eq!(recovered_login.before_state, AuditField::NotApplicable);
+    assert_eq!(recovered_login.after_state, AuditField::NotApplicable);
+    assert!(
+        !serde_json::to_string(&records)
+            .unwrap()
+            .contains(VALID_TOKEN)
+    );
 }
 
 async fn assert_oidc_startup_rejected_before_listening(
