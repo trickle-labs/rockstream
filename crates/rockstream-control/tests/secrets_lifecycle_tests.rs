@@ -347,7 +347,7 @@ async fn worker_secret_payload_limit_accepts_exact_bound_and_rejects_overflow() 
         .unwrap_err();
     assert_eq!(
         error.to_string(),
-        "[RS-3601] secret.capacity_exceeded: secret payload exceeds 1048576 serialized bytes. Next steps: remove unused secrets or references, then retry."
+        "[RS-2427] secret.capacity_exceeded: secret payload exceeds 1048576 serialized bytes. Next steps: remove unused secrets or references, then retry."
     );
     assert_eq!(
         store.get_secret(0, "bounded").await.unwrap().payload,

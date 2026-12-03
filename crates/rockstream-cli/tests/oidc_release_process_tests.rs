@@ -8420,7 +8420,11 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     let storage = temp.path().join("node-storage");
     let shard_dir = storage.join("gateway-shard");
     std::fs::create_dir_all(&shard_dir).unwrap();
+    let pki = rockstream_test_support::pki::TestPki::generate();
     let mut principal = scram_principal();
+    principal.login_methods.push(LoginMethod::Mtls {
+        certificate_sha256: certificate_sha256(&pki.cli_cert_path),
+    });
     principal.preset_grants.push(ScopedPresetGrant {
         preset: PermissionPreset::Builder,
         scope: PolicyScope::Namespace {
@@ -8510,9 +8514,68 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     .await
     .unwrap();
     let connection_task = tokio::spawn(connection);
+    let payload_limit = rockstream_types::secret::MAX_WORKER_SECRET_TOKEN_PAYLOAD_BYTES;
+    let empty_password_payload_bytes = serde_json::to_vec(&std::collections::HashMap::from([(
+        "password".to_owned(),
+        String::new(),
+    )]))
+    .unwrap()
+    .len();
+    let exact_password = "x".repeat(payload_limit - empty_password_payload_bytes);
+    assert_eq!(
+        serde_json::to_vec(&std::collections::HashMap::from([(
+            "password".to_owned(),
+            exact_password.clone(),
+        )]))
+        .unwrap()
+        .len(),
+        payload_limit
+    );
+    client
+        .simple_query(&format!(
+            "CREATE SECRET payload_boundary (TYPE = 'postgres_role', PASSWORD = '{exact_password}')"
+        ))
+        .await
+        .unwrap();
+    let secrets_before_overflow =
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap());
+    assert!(secrets_before_overflow.iter().any(|row| row
+        .iter()
+        .flatten()
+        .any(|value| value == "payload_boundary")));
+    assert!(!secrets_before_overflow
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|value| value == &exact_password));
+    let overflow_password = "x".repeat(payload_limit - empty_password_payload_bytes + 1);
+    let error = client
+        .simple_query(&format!(
+            "CREATE SECRET payload_overflow (TYPE = 'postgres_role', PASSWORD = '{overflow_password}')"
+        ))
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.code().code(), "54000");
+    assert_eq!(
+        db_error.message(),
+        "[RS-2427] secret.capacity_exceeded: secret payload exceeds 1048576 serialized bytes. Next steps: remove unused secrets or references, then retry."
+    );
+    assert!(!error.to_string().contains(&overflow_password));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secrets_before_overflow
+    );
+    client.simple_query("SELECT 1").await.unwrap();
     client
         .simple_query(
             "CREATE SECRET pg_auth (TYPE = 'postgres_role', PASSWORD = 'rotation-fixture-value')",
+        )
+        .await
+        .unwrap();
+    client
+        .simple_query(
+            "CREATE SECRET hidden_auth (TYPE = 'sasl_plain', username = 'hidden', password = 'hidden-fixture-value')",
         )
         .await
         .unwrap();
@@ -8533,6 +8596,64 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .simple_query("CREATE TABLE orders (id BIGINT, amount BIGINT)")
         .await
         .unwrap();
+    let secret_metadata_before_denials =
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap());
+    let sources_before_denial =
+        simple_query_rows(&client.simple_query("SHOW SOURCES").await.unwrap());
+    let denied_reference = "[RS-2401] auth.permission_denied: secret reference use is not authorized. Next steps: request an authorized scoped secret-use grant.";
+    let error = client
+        .simple_query("CREATE SOURCE missing_secret TYPE kafka (bootstrap_servers = 'localhost:9092', secret = 'missing_auth', topic = 'orders') FORMAT json")
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "28000");
+    assert_eq!(db_error.message(), denied_reference);
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains("hidden-fixture-value"));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secret_metadata_before_denials
+    );
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SOURCES").await.unwrap()),
+        sources_before_denial
+    );
+    client.simple_query("SELECT 1").await.unwrap();
+
+    client
+        .simple_query("CREATE TABLE secret_ref_probe (id BIGINT)")
+        .await
+        .unwrap();
+    client
+        .simple_query(
+            "CREATE MATERIALIZED VIEW secret_ref_probe_view AS SELECT id FROM secret_ref_probe",
+        )
+        .await
+        .unwrap();
+    let sinks_before_denial = simple_query_rows(&client.simple_query("SHOW SINKS").await.unwrap());
+    let error = client
+        .simple_query("CREATE SINK unauthorized_secret_sink FROM secret_ref_probe_view INTO KAFKA (brokers = 'localhost:9092', topic = 'unauthorized-secret', secret = 'hidden_auth', security.protocol = 'SASL_PLAINTEXT')")
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "28000");
+    assert_eq!(db_error.message(), denied_reference);
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains("hidden-fixture-value"));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secret_metadata_before_denials
+    );
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SINKS").await.unwrap()),
+        sinks_before_denial
+    );
+    client.simple_query("SELECT 1").await.unwrap();
+
     let slot_name = format!("rotation_{}", address.port());
     client
         .simple_query(&format!(
@@ -8917,7 +9038,7 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     let records = durable_catalog.list_security_audit_records().await.unwrap();
     assert_eq!(
         records.len(),
-        audit_before_client.len() + 4,
+        audit_before_client.len() + 6,
         "unexpected release audit sequence: {records:#?}"
     );
     assert_eq!(
@@ -8933,8 +9054,50 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .iter()
         .find(|record| record.action == SecurityAuditClass::SecretRotation)
         .unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 6);
     assert_eq!(authentication_events.len(), 3);
+    let denial_events = events
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthorizationDenial)
+        .collect::<Vec<_>>();
+    assert_eq!(denial_events.len(), 2);
+    for secret_name in ["missing_auth", "hidden_auth"] {
+        let denial = *denial_events
+            .iter()
+            .find(|record| record.target == AuditField::Known(secret_name.to_string()))
+            .unwrap();
+        let expected_denial = SecurityAuditRecord {
+            format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+            event_id: denial.event_id.clone(),
+            timestamp_ms: denial.timestamp_ms,
+            actor: AuditIdentity::Verified("scram:alice".to_string()),
+            target: AuditField::Known(secret_name.to_string()),
+            scope: AuditField::Known(
+                serde_json::to_string(&PolicyScope::Secret {
+                    namespace: "public".to_string(),
+                    name: secret_name.to_string(),
+                    consumer: Some(PrincipalId(1)),
+                })
+                .unwrap(),
+            ),
+            action: SecurityAuditClass::AuthorizationDenial,
+            outcome: SecurityAuditOutcome::Denied,
+            correlation: denial.correlation.clone(),
+            operation_id: AuditField::NotApplicable,
+            policy_revision: AuditField::Known(1),
+            before_state: AuditField::NotApplicable,
+            after_state: AuditField::NotApplicable,
+        };
+        assert_eq!(denial, &expected_denial);
+        assert!(denial.timestamp_ms > 0);
+        assert!(matches!(
+            &denial.correlation,
+            AuditCorrelation::Observed(id) if !id.is_empty()
+        ));
+        let suffix = denial.event_id.strip_prefix("gateway-authz-").unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(u128::from_str_radix(suffix, 16).is_ok());
+    }
     let rotation_correlation = rotation_audit.correlation.clone();
     assert!(matches!(
         &rotation_correlation,
@@ -9050,10 +9213,14 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .map(|record| expected_authentication(record))
         .collect::<Vec<_>>();
     expected_events.push(rotation_audit.clone());
+    expected_events.extend(denial_events.iter().map(|record| (**record).clone()));
     expected_events.sort_by_key(|record| (record.timestamp_ms, record.event_id.clone()));
     let mut observed_events = events.to_vec();
     observed_events.sort_by_key(|record| (record.timestamp_ms, record.event_id.clone()));
     assert_eq!(observed_events, expected_events);
+    let audit_json = serde_json::to_string(&records).unwrap();
+    assert!(!audit_json.contains("hidden-fixture-value"));
+    assert!(!audit_json.contains("rotation-fixture-value"));
     let operation = rockstream_control::ManagementOperationStore::new(
         rockstream_storage::build_runtime_object_store(&shard_dir, "gateway-shard").unwrap(),
     )
@@ -9075,6 +9242,66 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         Some(&serde_json::json!({"command_tag": "ALTER SECRET", "rows": 0}))
     );
     assert!(!serde_json::to_string(operation.request().unwrap())
+        .unwrap()
+        .contains("rotated-fixture-value"));
+
+    let control_working_dir = temp.path().join("rotation-status-control");
+    std::fs::create_dir_all(&control_working_dir).unwrap();
+    let control_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let management_address = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut control_process = start_control_process_with_operator(
+        &control_working_dir,
+        &storage,
+        control_address,
+        management_address,
+        &pki,
+        None,
+        false,
+        None,
+        false,
+        true,
+    )
+    .await;
+    wait_for_gateway(&mut control_process.0, control_address).await;
+    let mut management = wait_for_management_client(management_address, &pki).await;
+    let response = management
+        .get_operation(GetOperationRequest {
+            protocol_version: rockstream_management_proto::PROTOCOL_VERSION,
+            operation_id: rotation_id.to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        response.protocol_version,
+        rockstream_management_proto::PROTOCOL_VERSION
+    );
+    assert!(chrono::DateTime::parse_from_rfc3339(&response.observed_at).is_ok());
+    assert_eq!(response.source_version, "management-operation-records:v1");
+    let mut public_operation = response
+        .operation
+        .expect("authorized actor can query secret-rotation status");
+    assert!(chrono::DateTime::parse_from_rfc3339(&public_operation.started_at).is_ok());
+    assert!(chrono::DateTime::parse_from_rfc3339(&public_operation.updated_at).is_ok());
+    public_operation.started_at = "<timestamp>".to_owned();
+    public_operation.updated_at = "<timestamp>".to_owned();
+    assert_eq!(
+        public_operation,
+        ManagementWireOperation {
+            operation_id: rotation_id.to_owned(),
+            kind: "secret_rotation".to_owned(),
+            state: "succeeded".to_owned(),
+            started_at: "<timestamp>".to_owned(),
+            updated_at: "<timestamp>".to_owned(),
+            progress: "100%".to_owned(),
+            phase: "secret_rotation_committed".to_owned(),
+            error_code: String::new(),
+            next_steps: Vec::new(),
+            source_version: format!("operation-record:{MANAGEMENT_OPERATION_RECORD_VERSION}"),
+            result_json: r#"{"command_tag":"ALTER SECRET","rows":0}"#.to_owned(),
+        }
+    );
+    assert!(!serde_json::to_string(&public_operation)
         .unwrap()
         .contains("rotated-fixture-value"));
 }

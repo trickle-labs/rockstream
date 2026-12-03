@@ -15,7 +15,7 @@ This document is generated directly from `contracts/errors.toml` with zero manua
 - [1xxx: Pipeline, Plan & Optimization](#1xxx-pipeline-plan--optimization) (27 codes)
 - [17xx: Lease Management & Raft Leadership](#17xx-lease-management--raft-leadership) (4 codes)
 - [2xxx: Gateway, Query Execution & Wire Protocol](#2xxx-gateway-query-execution--wire-protocol) (38 codes)
-- [24xx: Authentication, mTLS & Secrets](#24xx-authentication-mtls--secrets) (18 codes)
+- [24xx: Authentication, mTLS & Secrets](#24xx-authentication-mtls--secrets) (19 codes)
 - [25xx-26xx: Extended Query, Cursors & Transactions](#25xx-26xx-extended-query-cursors--transactions) (9 codes)
 - [3xxx: Storage, Execution, Memory & Shuffle](#3xxx-storage-execution-memory--shuffle) (58 codes)
 - [4xxx: DDL, Catalog, Ingestion & Removed Connectors](#4xxx-ddl-catalog-ingestion--removed-connectors) (24 codes)
@@ -751,6 +751,7 @@ This document is generated directly from `contracts/errors.toml` with zero manua
 | [`RS-2424`](#rs-2424) | `secret.ddl_invalid` | Secret DDL syntax or configuration is invalid | `Error` | `42601` | `NonRetryable` |
 | [`RS-2425`](#rs-2425) | `secret.rotation_failed` | Secret or KEK rotation failed | `Fatal` | `XX000` | `NonRetryable` |
 | [`RS-2426`](#rs-2426) | `secret.in_use_by_source_or_sink` | Secret drop rejected because it is in active use by a source or sink | `Error` | `55000` | `NonRetryable` |
+| [`RS-2427`](#rs-2427) | `secret.capacity_exceeded` | Secret cache or rotation capacity exceeded | `Error` | `54000` | `ExponentialBackoff` |
 
 ### <a id="rs-2400"></a> `RS-2400` — Unauthenticated: request missing or carrying invalid credentials
 
@@ -895,6 +896,14 @@ This document is generated directly from `contracts/errors.toml` with zero manua
 - **SQLSTATE**: `55000`
 - **Retry Class**: `NonRetryable`
 - **Default Next Steps**: Drop or alter referencing sources and sinks before dropping the secret.
+
+### <a id="rs-2427"></a> `RS-2427` — Secret cache or rotation capacity exceeded
+
+- **Key**: `secret.capacity_exceeded`
+- **Severity**: `Error`
+- **SQLSTATE**: `54000`
+- **Retry Class**: `ExponentialBackoff`
+- **Default Next Steps**: Remove unused secrets or references, or wait for active secret operations to finish, then retry.
 
 ---
 

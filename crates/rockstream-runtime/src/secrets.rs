@@ -21,8 +21,17 @@ const AES_256_GCM_TAG_BYTES: usize = 16;
 pub enum SecretManagerError {
     #[error("[RS-2423] secret.token_invalid: {message}. Next steps: request a fresh secret token using valid mTLS node credentials.")]
     Invalid { message: String },
-    #[error("[RS-3601] secret token cache is full. Next steps: remove unused secret bindings before retrying.")]
+    #[error("[RS-2427] secret.capacity_exceeded: worker secret token cache is full. Next steps: remove unused secret bindings before retrying.")]
     Capacity,
+}
+
+impl SecretManagerError {
+    pub(crate) fn error_code(&self) -> rockstream_types::error_code::ErrorCode {
+        match self {
+            Self::Invalid { .. } => rockstream_types::error_code::RS_2423,
+            Self::Capacity => rockstream_types::error_code::RS_2427,
+        }
+    }
 }
 
 /// A decrypted secret retained only in the worker process heap.
@@ -353,6 +362,21 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn error_codes_match_secret_manager_error_kinds() {
+        assert_eq!(
+            SecretManagerError::Invalid {
+                message: "invalid token".to_owned(),
+            }
+            .error_code(),
+            rockstream_types::error_code::RS_2423
+        );
+        assert_eq!(
+            SecretManagerError::Capacity.error_code(),
+            rockstream_types::error_code::RS_2427
+        );
+    }
+
+    #[test]
     fn cache_byte_admission_counts_active_and_pending_generations() {
         let active = (WorkloadId(1), "active".to_owned());
         let other = (WorkloadId(2), "other".to_owned());
@@ -553,7 +577,7 @@ mod tests {
             .expect("overflow must be rejected");
         assert_eq!(
             error.to_string(),
-            "[RS-3601] secret token cache is full. Next steps: remove unused secret bindings before retrying."
+            "[RS-2427] secret.capacity_exceeded: worker secret token cache is full. Next steps: remove unused secret bindings before retrying."
         );
         assert_eq!(manager.fill_bytes(), MAX_WORKER_SECRET_CACHE_BYTES);
         assert_eq!(
@@ -643,7 +667,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "[RS-3601] secret token cache is full. Next steps: remove unused secret bindings before retrying."
+            "[RS-2427] secret.capacity_exceeded: worker secret token cache is full. Next steps: remove unused secret bindings before retrying."
         );
         assert_eq!(manager.fill_level(), MAX_WORKER_SECRET_TOKENS);
         assert!(manager

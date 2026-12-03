@@ -95,6 +95,7 @@
 | RS-2424 | secret.ddl_invalid | Secret DDL syntax or configuration is invalid | ERROR | 42601 | NonRetryable | Check CREATE/ALTER SECRET syntax and required options (e.g. TYPE). | rs-2424 |
 | RS-2425 | secret.rotation_failed | Secret or KEK rotation failed | FATAL | XX000 | NonRetryable | Verify the target KEK provider is reachable and active connectors are responsive. | rs-2425 |
 | RS-2426 | secret.in_use_by_source_or_sink | Secret drop rejected because it is in active use by a source or sink | ERROR | 55000 | NonRetryable | Drop or alter referencing sources and sinks before dropping the secret. | rs-2426 |
+| RS-2427 | secret.capacity_exceeded | Secret cache or rotation capacity exceeded | ERROR | 54000 | ExponentialBackoff | Remove unused secrets or references, or wait for active secret operations to finish, then retry. | rs-2427 |
 | RS-2500 | copy.table_not_found | COPY target table does not exist in the catalog | ERROR | 42P01 | NonRetryable | Register the table with CREATE TABLE before using COPY FROM STDIN. | rs-2500 |
 | RS-2501 | copy.column_count_mismatch | COPY row field count does not match declared column count or invalid encoding | ERROR | 22000 | NonRetryable | Check that the TSV row matches the column count declared in COPY or the catalog. | rs-2501 |
 | RS-2560 | transaction.in_failed_sql_transaction | Query cannot run inside a failed transaction block | ERROR | 25P02 | NonRetryable | Issue ROLLBACK to exit the failed block, then retry. | rs-2560 |
