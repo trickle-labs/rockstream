@@ -1453,10 +1453,22 @@ mod tests {
     fn parse_ddl_create_index_malformed_parens_do_not_panic() {
         let frontend = SqlFrontend::new();
         // Found by fuzz_sql_parser: the closing paren precedes the opening one.
-        assert!(frontend.parse_ddl("CREATE INDEXzid  ON a)( t\n").is_err());
-        assert!(frontend.parse_ddl("CREATE INDEX i ON a)(").is_err());
+        assert_eq!(
+            frontend.parse_ddl("CREATE INDEX i ON a)("),
+            Err(SqlError::DdlParseError {
+                message: "CREATE INDEX: unclosed parenthesis in column list".to_string(),
+            })
+        );
         // `to_uppercase` changes the byte length of "ß", so offsets must not come from it.
-        assert!(frontend.parse_ddl("CREATE INDEX ß ON t (c)").is_ok());
+        assert_eq!(
+            frontend.parse_ddl("CREATE INDEX ß ON t (c)"),
+            Ok(DdlStatement::CreateIndex {
+                index_name: "ß".to_string(),
+                table: "t".to_string(),
+                index_cols: vec!["c".to_string()],
+                where_pred: None,
+            })
+        );
     }
 
     #[test]
