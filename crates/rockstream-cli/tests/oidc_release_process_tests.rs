@@ -155,31 +155,39 @@ async fn serve_jwks(listener: TcpListener, requests: usize, transient_failures: 
     }
 }
 
-async fn serve_jwks_with_expired_refresh_failure(listener: TcpListener) {
+async fn serve_jwks_with_blocked_expired_refresh(
+    listener: TcpListener,
+    refresh_started: tokio::sync::oneshot::Sender<()>,
+    release_refresh: tokio::sync::oneshot::Receiver<()>,
+) {
     let body = TEST_JWKS.as_bytes();
-    for request_index in 0..3 {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 2048];
-        let _ = stream.read(&mut request).await.unwrap();
-        if request_index == 1 {
-            stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            continue;
-        }
-        let cache_control = if request_index == 0 {
-            "Cache-Control: max-age=1\r\n"
-        } else {
-            ""
-        };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cache_control}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
-    }
+    let (mut initial, _) = listener.accept().await.unwrap();
+    let mut request = [0; 2048];
+    let _ = initial.read(&mut request).await.unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: max-age=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    initial.write_all(response.as_bytes()).await.unwrap();
+    initial.write_all(body).await.unwrap();
+
+    let (mut refresh, _) = listener.accept().await.unwrap();
+    let _ = refresh.read(&mut request).await.unwrap();
+    refresh_started.send(()).unwrap();
+    release_refresh.await.unwrap();
+    refresh
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+
+    let (mut recovered, _) = listener.accept().await.unwrap();
+    let _ = recovered.read(&mut request).await.unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    recovered.write_all(response.as_bytes()).await.unwrap();
+    recovered.write_all(body).await.unwrap();
 }
 
 async fn serve_chunked_oversized_jwks(listener: TcpListener) {
@@ -461,6 +469,34 @@ async fn read_worker_secret_cache_metrics(address: std::net::SocketAddr) -> Opti
     (lines.len() == 2).then_some(lines)
 }
 
+async fn read_jwks_refresh_waiter_metric(address: std::net::SocketAddr) -> Option<u64> {
+    let mut stream = tokio::net::TcpStream::connect(address).await.ok()?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.ok()?;
+    response
+        .split_once("\r\n\r\n")?
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("jwks_refresh_waiters ")?.parse().ok())
+}
+
+async fn wait_for_jwks_refresh_waiter_metric(address: std::net::SocketAddr, expected: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if read_jwks_refresh_waiter_metric(address).await == Some(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("JWKS refresh waiter metric did not reach the expected value");
+}
+
 async fn wait_for_worker_secret_cache_metrics(
     address: std::net::SocketAddr,
     entries: u64,
@@ -534,6 +570,33 @@ async fn oidc_authentication_error_for_user(
         Err(error) => error,
         Ok(_) => panic!("the release process accepted a rejected OIDC token"),
     }
+}
+
+async fn oidc_authentication_query(
+    port: u16,
+    token: &str,
+    client_tls: &rustls::ClientConfig,
+) -> Result<Vec<i64>, tokio_postgres::Error> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .user("alice")
+        .password(token)
+        .dbname("test")
+        .ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (client, connection) = config
+        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(
+            client_tls.clone(),
+        ))
+        .await?;
+    let connection_task = tokio::spawn(connection);
+    let result = client
+        .query("SELECT 1 AS value", &[])
+        .await
+        .map(|rows| rows.into_iter().map(|row| row.get(0)).collect());
+    connection_task.abort();
+    result
 }
 
 async fn assert_scram_login_rejected(port: u16, username: &str) {
@@ -842,6 +905,35 @@ fn start_gateway_process(
     audience: &str,
     jwks_url: &str,
 ) -> RunningGateway {
+    start_gateway_process_with_metrics(
+        working_dir,
+        storage,
+        address,
+        cert_path,
+        key_path,
+        auth_mode,
+        ca_cert_path,
+        issuer,
+        audience,
+        jwks_url,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_gateway_process_with_metrics(
+    working_dir: &Path,
+    storage: &Path,
+    address: std::net::SocketAddr,
+    cert_path: &Path,
+    key_path: &Path,
+    auth_mode: &str,
+    ca_cert_path: Option<&Path>,
+    issuer: &str,
+    audience: &str,
+    jwks_url: &str,
+    metrics_addr: Option<&str>,
+) -> RunningGateway {
     let mut node_config = rockstream_types::config::NodeConfig::default();
     node_config.auth.mode = auth_mode.to_string();
     node_config.auth.oidc_issuer = Some(issuer.to_string());
@@ -856,7 +948,8 @@ fn start_gateway_process(
     )
     .unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+    command
         .current_dir(working_dir)
         .env("RUST_LOG", "info")
         .env("RS_SECRET_KEK", "release-test-kek")
@@ -872,7 +965,11 @@ fn start_gateway_process(
             &address.to_string(),
             "--auth",
             auth_mode,
-        ])
+        ]);
+    if let Some(metrics_addr) = metrics_addr {
+        command.args(["--metrics-addr", metrics_addr]);
+    }
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -7474,7 +7571,7 @@ async fn oidc_password_auth_runs_in_release_process_and_audits_after_restart() {
 }
 
 #[tokio::test]
-async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_process() {
+async fn oidc_expired_jwks_refresh_failure_bounds_waiters_and_recovers_in_release_process() {
     let _port_lock = RELEASE_PROCESS_PORT_LOCK.lock().await;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let temp = tempfile::tempdir().unwrap();
@@ -7526,9 +7623,17 @@ async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_
     let jwks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jwks_addr = jwks_listener.local_addr().unwrap();
     let jwks_url = format!("http://{jwks_addr}/jwks");
-    let jwks_task = tokio::spawn(serve_jwks_with_expired_refresh_failure(jwks_listener));
+    let (refresh_started_tx, refresh_started_rx) = tokio::sync::oneshot::channel();
+    let (release_refresh_tx, release_refresh_rx) = tokio::sync::oneshot::channel();
+    let jwks_task = tokio::spawn(serve_jwks_with_blocked_expired_refresh(
+        jwks_listener,
+        refresh_started_tx,
+        release_refresh_rx,
+    ));
     let address: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut process = start_gateway_process(
+    let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let metrics_addr_arg = metrics_addr.to_string();
+    let mut process = start_gateway_process_with_metrics(
         temp.path(),
         &storage,
         address,
@@ -7539,6 +7644,7 @@ async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_
         "https://issuer.example",
         "rockstream",
         &jwks_url,
+        Some(&metrics_addr_arg),
     );
     wait_for_gateway(&mut process.0, address).await;
 
@@ -7547,39 +7653,47 @@ async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_
     let client_tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 0).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let refresh_error = oidc_authentication_error(address.port(), VALID_TOKEN, &client_tls).await;
+    let leader_tls = client_tls.clone();
+    let leader = tokio::spawn(async move {
+        oidc_authentication_query(address.port(), VALID_TOKEN, &leader_tls).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), refresh_started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let waiters = (0..64)
+        .map(|_| {
+            let client_tls = client_tls.clone();
+            tokio::spawn(async move {
+                oidc_authentication_query(address.port(), VALID_TOKEN, &client_tls).await
+            })
+        })
+        .collect::<Vec<_>>();
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 64).await;
+
+    let overflow = oidc_authentication_query(address.port(), VALID_TOKEN, &client_tls)
+        .await
+        .unwrap_err();
+    assert_eq!(overflow.as_db_error().unwrap().code().code(), "28000");
+    assert_eq!(
+        overflow.as_db_error().unwrap().message(),
+        "[RS-2400] auth.unauthenticated: OIDC JWKS refresh wait capacity is full. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
+    );
+
+    release_refresh_tx.send(()).unwrap();
+    let refresh_error = leader.await.unwrap().unwrap_err();
     assert_eq!(refresh_error.as_db_error().unwrap().code().code(), "28000");
     assert_eq!(
         refresh_error.as_db_error().unwrap().message(),
         "[RS-2400] auth.unauthenticated: OIDC JWKS endpoint returned an unsuccessful status. next_steps: Provide valid credentials (Bearer token or mTLS certificate)"
     );
-
-    let mut recovered_login = tokio_postgres::Config::new();
-    recovered_login
-        .host("127.0.0.1")
-        .port(address.port())
-        .user("alice")
-        .password(VALID_TOKEN)
-        .dbname("test")
-        .ssl_mode(tokio_postgres::config::SslMode::Require);
-    let (recovered_client, recovered_connection) = recovered_login
-        .connect(tokio_postgres_rustls::MakeRustlsConnect::new(client_tls))
-        .await
-        .expect("valid OIDC login should recover after JWKS refresh succeeds");
-    let recovered_connection_task = tokio::spawn(recovered_connection);
-    let rows = recovered_client
-        .query("SELECT 1 AS value", &[])
-        .await
-        .unwrap();
-    assert_eq!(
-        rows.iter()
-            .map(|row| row.get::<_, i64>(0))
-            .collect::<Vec<_>>(),
-        vec![1i64]
-    );
-    drop(recovered_client);
-    recovered_connection_task.abort();
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().unwrap(), vec![1]);
+    }
+    wait_for_jwks_refresh_waiter_metric(metrics_addr, 0).await;
     jwks_task.await.unwrap();
     process.0.kill().unwrap();
     process.0.wait().unwrap();
@@ -7594,83 +7708,80 @@ async fn oidc_expired_jwks_refresh_failure_denies_login_and_recovers_in_release_
         vec![administrator.clone()]
     );
     let records = recovered.list_security_audit_records().await.unwrap();
-    assert_eq!(records.len(), 3);
+    assert_eq!(records.len(), 67);
     assert_eq!(
         records[0],
         expected_bootstrap_audit(&administrator, 1, records[0].timestamp_ms)
     );
     assert!(records[0].timestamp_ms > 0);
-    let refresh_failure = &records[1];
+    let authentication_records = &records[1..];
+    let failures = authentication_records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationFailure)
+        .collect::<Vec<_>>();
+    let successes = authentication_records
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthenticationSuccess)
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(successes.len(), 64);
+    for record in failures {
+        assert_eq!(record.format_version, SECURITY_AUDIT_FORMAT_VERSION);
+        assert_eq!(record.actor, AuditIdentity::Unknown);
+        assert_eq!(record.target, AuditField::Unknown);
+        assert_eq!(record.scope, AuditField::NotApplicable);
+        assert_eq!(record.outcome, SecurityAuditOutcome::Failure);
+        assert_eq!(record.operation_id, AuditField::NotApplicable);
+        assert_eq!(record.policy_revision, AuditField::Unknown);
+        assert_eq!(record.before_state, AuditField::NotApplicable);
+        assert_eq!(record.after_state, AuditField::NotApplicable);
+        assert!(record.timestamp_ms > 0);
+        let event_id = record.event_id.strip_prefix("gateway-authn-").unwrap();
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
+    for record in successes {
+        assert_eq!(record.format_version, SECURITY_AUDIT_FORMAT_VERSION);
+        assert_eq!(
+            record.actor,
+            AuditIdentity::Verified(
+                rockstream_gateway::auth::Principal::Oidc {
+                    issuer: "https://issuer.example".to_string(),
+                    sub: "alice".to_string(),
+                }
+                .actor()
+            )
+        );
+        assert_eq!(record.target, AuditField::Known("principal:1".to_string()));
+        assert_eq!(record.scope, AuditField::NotApplicable);
+        assert_eq!(record.outcome, SecurityAuditOutcome::Success);
+        assert_eq!(record.operation_id, AuditField::NotApplicable);
+        assert_eq!(record.policy_revision, AuditField::Known(1));
+        assert_eq!(record.before_state, AuditField::NotApplicable);
+        assert_eq!(record.after_state, AuditField::NotApplicable);
+        assert!(record.timestamp_ms > 0);
+        let event_id = record.event_id.strip_prefix("gateway-authn-").unwrap();
+        assert_eq!(event_id.len(), 32);
+        assert!(u128::from_str_radix(event_id, 16).is_ok());
+        assert!(matches!(
+            &record.correlation,
+            AuditCorrelation::Observed(value)
+                if value.len() == 32 && u128::from_str_radix(value, 16).is_ok()
+        ));
+    }
     assert_eq!(
-        refresh_failure.format_version,
-        SECURITY_AUDIT_FORMAT_VERSION
+        authentication_records
+            .iter()
+            .map(|record| record.event_id.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        66
     );
-    assert!(refresh_failure.event_id.starts_with("gateway-authn-"));
-    assert_eq!(refresh_failure.event_id.len(), "gateway-authn-".len() + 32);
-    assert!(
-        refresh_failure.event_id["gateway-authn-".len()..]
-            .chars()
-            .all(|digit| digit.is_ascii_hexdigit())
-    );
-    assert!(refresh_failure.timestamp_ms > 0);
-    assert_eq!(refresh_failure.actor, AuditIdentity::Unknown);
-    assert_eq!(refresh_failure.target, AuditField::Unknown);
-    assert_eq!(refresh_failure.scope, AuditField::NotApplicable);
-    assert_eq!(
-        refresh_failure.action,
-        SecurityAuditClass::AuthenticationFailure
-    );
-    assert_eq!(refresh_failure.outcome, SecurityAuditOutcome::Failure);
-    assert!(matches!(
-        &refresh_failure.correlation,
-        AuditCorrelation::Observed(value) if !value.is_empty()
-    ));
-    assert_eq!(refresh_failure.operation_id, AuditField::NotApplicable);
-    assert_eq!(refresh_failure.policy_revision, AuditField::Unknown);
-    assert_eq!(refresh_failure.before_state, AuditField::NotApplicable);
-    assert_eq!(refresh_failure.after_state, AuditField::NotApplicable);
-    let recovered_login = &records[2];
-    assert!(recovered_login.event_id.starts_with("gateway-authn-"));
-    assert_eq!(recovered_login.event_id.len(), "gateway-authn-".len() + 32);
-    assert!(
-        recovered_login.event_id["gateway-authn-".len()..]
-            .chars()
-            .all(|digit| digit.is_ascii_hexdigit())
-    );
-    assert_eq!(
-        recovered_login.format_version,
-        SECURITY_AUDIT_FORMAT_VERSION
-    );
-    assert!(recovered_login.timestamp_ms > 0);
-    assert!(recovered_login.timestamp_ms >= refresh_failure.timestamp_ms);
-    assert_eq!(
-        recovered_login.actor,
-        AuditIdentity::Verified(
-            rockstream_gateway::auth::Principal::Oidc {
-                issuer: "https://issuer.example".to_string(),
-                sub: "alice".to_string(),
-            }
-            .actor()
-        )
-    );
-    assert_eq!(
-        recovered_login.target,
-        AuditField::Known("principal:1".to_string())
-    );
-    assert_eq!(recovered_login.scope, AuditField::NotApplicable);
-    assert_eq!(
-        recovered_login.action,
-        SecurityAuditClass::AuthenticationSuccess
-    );
-    assert_eq!(recovered_login.outcome, SecurityAuditOutcome::Success);
-    assert!(matches!(
-        &recovered_login.correlation,
-        AuditCorrelation::Observed(value) if !value.is_empty()
-    ));
-    assert_eq!(recovered_login.operation_id, AuditField::NotApplicable);
-    assert_eq!(recovered_login.policy_revision, AuditField::Known(1));
-    assert_eq!(recovered_login.before_state, AuditField::NotApplicable);
-    assert_eq!(recovered_login.after_state, AuditField::NotApplicable);
     assert!(
         !serde_json::to_string(&records)
             .unwrap()
