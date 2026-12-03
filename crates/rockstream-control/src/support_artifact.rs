@@ -303,6 +303,9 @@ impl SupportArtifactStore {
         if artifact.owner != owner {
             return Err(ArtifactStoreError::WrongOwner);
         }
+        if artifact.size > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactStoreError::TooLarge);
+        }
         let result = self
             .store
             .get(&self.artifact_path_with_generation(
@@ -314,6 +317,9 @@ impl SupportArtifactStore {
                 ObjectStoreError::NotFound { .. } => ArtifactStoreError::NotFound,
                 _ => ArtifactStoreError::StorageUnavailable,
             })?;
+        if result.meta.size > MAX_ARTIFACT_BYTES as u64 {
+            return Err(ArtifactStoreError::TooLarge);
+        }
         let content = result
             .bytes()
             .await
