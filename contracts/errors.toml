@@ -934,6 +934,16 @@ default_next_steps = "Drop or alter referencing sources and sinks before droppin
 doc_anchor = "rs-2426"
 
 [[error]]
+code = "RS-2427"
+key = "secret.capacity_exceeded"
+title = "Secret cache or rotation capacity exceeded"
+severity = "Error"
+sqlstate = "54000"
+retry_class = "ExponentialBackoff"
+default_next_steps = "Remove unused secrets or references, or wait for active secret operations to finish, then retry."
+doc_anchor = "rs-2427"
+
+[[error]]
 code = "RS-2500"
 key = "copy.table_not_found"
 title = "COPY target table does not exist in the catalog"

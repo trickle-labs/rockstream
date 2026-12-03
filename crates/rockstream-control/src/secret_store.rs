@@ -16,7 +16,7 @@ use rockstream_types::authorization::{
     SecurityAuditOutcome, SecurityAuditRecord, SECURITY_AUDIT_FORMAT_VERSION,
 };
 use rockstream_types::error_code::{
-    ErrorCode, RS_2420, RS_2421, RS_2422, RS_2423, RS_2424, RS_2425, RS_2426, RS_3601,
+    ErrorCode, RS_2420, RS_2421, RS_2422, RS_2423, RS_2424, RS_2425, RS_2426, RS_2427,
 };
 use rockstream_types::secret::{
     EncryptedSecret, Secret, SecretMetadata, SecretRotation, SecretToken, SecretType,
@@ -289,7 +289,7 @@ impl SecretStoreError {
 
     fn capacity_exceeded(message: impl Into<String>) -> Self {
         Self::CapacityExceeded {
-            code: RS_3601,
+            code: RS_2427,
             message: message.into(),
         }
     }
@@ -1659,7 +1659,7 @@ mod rotation_capacity_tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "[RS-3601] secret.capacity_exceeded: KEK rotation staging limit reached (maximum 1000000 entries and 67108864 serialized bytes). Next steps: remove unused secrets or references, then retry."
+            "[RS-2427] secret.capacity_exceeded: KEK rotation staging limit reached (maximum 1000000 entries and 67108864 serialized bytes). Next steps: remove unused secrets or references, then retry."
         );
         for (entries, bytes, next_bytes) in [
             (MAX_KEK_ROTATION_STAGED_ENTRIES, 0, 0),
@@ -1669,7 +1669,7 @@ mod rotation_capacity_tests {
                 next_kek_rotation_staging_fill(entries, bytes, next_bytes)
                     .unwrap_err()
                     .to_string(),
-                "[RS-3601] secret.capacity_exceeded: KEK rotation staging limit reached (maximum 1000000 entries and 67108864 serialized bytes). Next steps: remove unused secrets or references, then retry."
+                "[RS-2427] secret.capacity_exceeded: KEK rotation staging limit reached (maximum 1000000 entries and 67108864 serialized bytes). Next steps: remove unused secrets or references, then retry."
             );
         }
     }
@@ -1694,7 +1694,7 @@ mod rotation_capacity_tests {
         let error = store.get_secret(0, "missing").await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "[RS-3601] secret.capacity_exceeded: secret rotation waiter limit reached (maximum 64); retry after active operations complete. Next steps: remove unused secrets or references, then retry."
+            "[RS-2427] secret.capacity_exceeded: secret rotation waiter limit reached (maximum 64); retry after active operations complete. Next steps: remove unused secrets or references, then retry."
         );
 
         drop(permits);

@@ -5063,7 +5063,7 @@ where
                         .as_secs();
                     if let Err(error) = secret_manager_clone.resolve_token(&token, now_secs) {
                         tracing::error!(
-                            code = %rockstream_types::error_code::RS_2423,
+                            code = %error.error_code(),
                             error = %error,
                             "worker secret token rejected"
                         );
@@ -5077,7 +5077,7 @@ where
                         secret_manager_clone.track_refresh(workload_id, secret_name.clone())
                     {
                         tracing::error!(
-                            code = %rockstream_types::error_code::RS_3601,
+                            code = %error.error_code(),
                             %error,
                             "worker secret refresh target limit reached"
                         );

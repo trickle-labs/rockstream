@@ -472,6 +472,8 @@ pub const RS_2424: ErrorCode = ErrorCode::new(2424);
 pub const RS_2425: ErrorCode = ErrorCode::new(2425);
 /// Secret drop rejected because it is in active use by a source or sink.
 pub const RS_2426: ErrorCode = ErrorCode::new(2426);
+/// Secret cache or rotation capacity exceeded.
+pub const RS_2427: ErrorCode = ErrorCode::new(2427);
 /// COPY target table does not exist in the catalog.
 pub const RS_2500: ErrorCode = ErrorCode::new(2500);
 /// COPY row field count does not match declared column count or invalid encoding.
@@ -1004,6 +1006,7 @@ mod tests {
                 "secret.in_use_by_source_or_sink",
                 Severity::Error,
             ),
+            (RS_2427, 2427, "secret.capacity_exceeded", Severity::Error),
         ];
 
         for (code, val, expected_slug, expected_sev) in codes {
