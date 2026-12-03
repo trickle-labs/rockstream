@@ -4917,8 +4917,8 @@ tokens are not written to logs, audit events, support bundles, or shard state.
 
 **Audit.** Every `CREATE SECRET`, `ALTER SECRET`, `DROP SECRET`, and secret-
 token issuance is recorded in the audit log with actor, timestamp, and target
-secret name (never the value). `SHOW SECRETS` displays names and types but
-never values.
+secret name (never the value). `SHOW SECRETS` displays names, types, timestamps,
+versions, and source/sink consumer references, but never secret values.
 
 **Rotation.** `ALTER SECRET <name> SET (PASSWORD = '...')` updates the
 encrypted blob. Active connectors using that secret receive a rotation signal
