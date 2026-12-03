@@ -12801,8 +12801,13 @@ impl GatewayHandler {
                     Some(s.updated_at.to_string()),
                     Some(s.version.to_string()),
                     Some(
-                        serde_json::to_string(&s.consumer_references)
-                            .expect("secret reference names are serializable"),
+                        serde_json::Value::Array(
+                            s.consumer_references
+                                .into_iter()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        )
+                        .to_string(),
                     ),
                 ]
             })
