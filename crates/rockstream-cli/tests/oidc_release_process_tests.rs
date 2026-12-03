@@ -11187,23 +11187,14 @@ async fn support_artifact_download_is_bound_to_authenticated_principal() {
             expected_revision: operator.revision,
             expected_grantor_revision: 1,
             idempotency_key: changed_grants_id.clone(),
-            preset_grants: Vec::new(),
-            scoped_grants: vec![
-                SecurityActionGrant {
-                    action: "support_download".to_owned(),
-                    scope_json: serde_json::to_string(&PolicyScope::Artifact {
-                        opaque_id: artifact_id.clone(),
-                    })
-                    .unwrap(),
-                },
-                SecurityActionGrant {
-                    action: "support_generate".to_owned(),
-                    scope_json: serde_json::to_string(&PolicyScope::Node {
-                        node_id: "worker-999".to_owned(),
-                    })
-                    .unwrap(),
-                },
-            ],
+            preset_grants: vec![SecurityPresetGrant {
+                preset: "operator".to_owned(),
+                scope_json: serde_json::to_string(&PolicyScope::Node {
+                    node_id: "worker-999".to_owned(),
+                })
+                .unwrap(),
+            }],
+            scoped_grants: Vec::new(),
         })
         .await
         .unwrap()
