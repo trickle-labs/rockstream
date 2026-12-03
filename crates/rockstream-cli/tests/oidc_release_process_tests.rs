@@ -7836,10 +7836,12 @@ async fn release_process_rejects_unavailable_scram_storage_before_listener() {
         .nth(1)
         .and_then(|value| value.split_whitespace().next())
         .expect("startup diagnostic correlation id");
-    let normalized = stderr.replace(correlation_id, "<correlation_id>");
+    let normalized = stderr
+        .replace(correlation_id, "<correlation_id>")
+        .replace(storage.to_str().unwrap(), "<storage>");
     assert_eq!(
         normalized.trim_end(),
-        "[RS-0003] storage.unavailable: Storage unavailable (detail=cannot create gateway-shard dir: Not a directory (os error 20)) (correlation_id=<correlation_id> context=detail=cannot create gateway-shard dir: Not a directory (os error 20)) next_steps: Verify storage directory permissions and disk space.\n  next steps: Check storage directory permissions."
+        "[RS-0003] storage.unavailable: Storage unavailable (detail=could not create storage directory <storage>: File exists (os error 17)) (correlation_id=<correlation_id> context=detail=could not create storage directory <storage>: File exists (os error 17)) next_steps: Verify storage directory permissions and disk space.\n  next steps: Check that the parent path exists and is writable."
     );
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
 }
