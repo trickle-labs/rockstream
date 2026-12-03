@@ -7782,11 +7782,9 @@ async fn oidc_expired_jwks_refresh_failure_bounds_waiters_and_recovers_in_releas
             .len(),
         66
     );
-    assert!(
-        !serde_json::to_string(&records)
-            .unwrap()
-            .contains(VALID_TOKEN)
-    );
+    assert!(!serde_json::to_string(&records)
+        .unwrap()
+        .contains(VALID_TOKEN));
 }
 
 async fn assert_oidc_startup_rejected_before_listening(
