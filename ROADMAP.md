@@ -2709,11 +2709,15 @@ secret rotation during operation
 
 No secret values may appear in ordinary diagnostics or support bundles.
 
-The allowed and denied matrix must cover the fixed presets across pgwire,
-management RPCs, and CLI calls, including an operator denied business data,
-secret values, and grant administration. These requirements own UIE-M2 and
-UIE-M8. The `ConsoleComponent` may expose their results only after this shared
-security model passes.
+Across the representative cases, cover every fixed preset and action family,
+and include a relevant release-process request through each supported public
+entrypoint family: pgwire, management RPCs, CLI calls, and HTTP where exposed.
+Retain an intended allow and relevant denial for each preset, including an
+operator denied business data, secret values, and grant administration. The
+full preset-by-action-by-scope-by-entrypoint-by-session cross-product is deferred
+to [issue #592](https://github.com/trickle-labs/rockstream/issues/592). These
+requirements own UIE-M2 and UIE-M8. The `ConsoleComponent` may expose their
+results only after this shared security model passes.
 
 ---
 
