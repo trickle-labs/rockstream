@@ -11,6 +11,8 @@ Choose a path by what you need to do:
   PostgreSQL source changes.
 - Read the [history](history.md) and [architecture decisions](adr/README.md).
 - See the proposed [regional-cell qualification contract](testing/regional-cell-qualification.md).
+- Explore the proposed [software-farm design](software-farm.md), starting with
+  the Hunter and the Gardener.
 
 ## Reference
 
