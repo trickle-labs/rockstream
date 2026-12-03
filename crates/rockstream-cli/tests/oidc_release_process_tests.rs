@@ -8569,6 +8569,12 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         )
         .await
         .unwrap();
+    client
+        .simple_query(
+            "CREATE SECRET hidden_auth (TYPE = 'sasl_plain', username = 'hidden', password = 'hidden-fixture-value')",
+        )
+        .await
+        .unwrap();
     let secret_marker = "malformed-secret-fixture";
     let malformed = format!("ALTER SECRET pg_auth SET (PASSWORD = '{secret_marker}'");
     let error = client.simple_query(&malformed).await.unwrap_err();
@@ -8586,6 +8592,64 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .simple_query("CREATE TABLE orders (id BIGINT, amount BIGINT)")
         .await
         .unwrap();
+    let secret_metadata_before_denials =
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap());
+    let sources_before_denial =
+        simple_query_rows(&client.simple_query("SHOW SOURCES").await.unwrap());
+    let denied_reference = "[RS-2401] auth.permission_denied: secret reference use is not authorized. Next steps: request an authorized scoped secret-use grant.";
+    let error = client
+        .simple_query("CREATE SOURCE missing_secret TYPE kafka (bootstrap_servers = 'localhost:9092', secret = 'missing_auth', topic = 'orders') FORMAT json")
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "28000");
+    assert_eq!(db_error.message(), denied_reference);
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains("hidden-fixture-value"));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secret_metadata_before_denials
+    );
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SOURCES").await.unwrap()),
+        sources_before_denial
+    );
+    client.simple_query("SELECT 1").await.unwrap();
+
+    client
+        .simple_query("CREATE TABLE secret_ref_probe (id BIGINT)")
+        .await
+        .unwrap();
+    client
+        .simple_query(
+            "CREATE MATERIALIZED VIEW secret_ref_probe_view AS SELECT id FROM secret_ref_probe",
+        )
+        .await
+        .unwrap();
+    let sinks_before_denial = simple_query_rows(&client.simple_query("SHOW SINKS").await.unwrap());
+    let error = client
+        .simple_query("CREATE SINK unauthorized_secret_sink FROM secret_ref_probe_view INTO KAFKA (brokers = 'localhost:9092', topic = 'unauthorized-secret', secret = 'hidden_auth', security.protocol = 'SASL_PLAINTEXT')")
+        .await
+        .unwrap_err();
+    let db_error = error.as_db_error().unwrap();
+    assert_eq!(db_error.severity(), "ERROR");
+    assert_eq!(db_error.code().code(), "28000");
+    assert_eq!(db_error.message(), denied_reference);
+    assert_eq!(db_error.detail(), None);
+    assert_eq!(db_error.hint(), None);
+    assert!(!error.to_string().contains("hidden-fixture-value"));
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SECRETS").await.unwrap()),
+        secret_metadata_before_denials
+    );
+    assert_eq!(
+        simple_query_rows(&client.simple_query("SHOW SINKS").await.unwrap()),
+        sinks_before_denial
+    );
+    client.simple_query("SELECT 1").await.unwrap();
+
     let slot_name = format!("rotation_{}", address.port());
     client
         .simple_query(&format!(
@@ -8970,7 +9034,7 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     let records = durable_catalog.list_security_audit_records().await.unwrap();
     assert_eq!(
         records.len(),
-        audit_before_client.len() + 4,
+        audit_before_client.len() + 6,
         "unexpected release audit sequence: {records:#?}"
     );
     assert_eq!(
@@ -8986,8 +9050,50 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .iter()
         .find(|record| record.action == SecurityAuditClass::SecretRotation)
         .unwrap();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 6);
     assert_eq!(authentication_events.len(), 3);
+    let denial_events = events
+        .iter()
+        .filter(|record| record.action == SecurityAuditClass::AuthorizationDenial)
+        .collect::<Vec<_>>();
+    assert_eq!(denial_events.len(), 2);
+    for secret_name in ["missing_auth", "hidden_auth"] {
+        let denial = *denial_events
+            .iter()
+            .find(|record| record.target == AuditField::Known(secret_name.to_string()))
+            .unwrap();
+        let expected_denial = SecurityAuditRecord {
+            format_version: rockstream_types::authorization::SECURITY_AUDIT_FORMAT_VERSION,
+            event_id: denial.event_id.clone(),
+            timestamp_ms: denial.timestamp_ms,
+            actor: AuditIdentity::Verified("scram:alice".to_string()),
+            target: AuditField::Known(secret_name.to_string()),
+            scope: AuditField::Known(
+                serde_json::to_string(&PolicyScope::Secret {
+                    namespace: "public".to_string(),
+                    name: secret_name.to_string(),
+                    consumer: Some(PrincipalId(1)),
+                })
+                .unwrap(),
+            ),
+            action: SecurityAuditClass::AuthorizationDenial,
+            outcome: SecurityAuditOutcome::Denied,
+            correlation: denial.correlation.clone(),
+            operation_id: AuditField::NotApplicable,
+            policy_revision: AuditField::Known(1),
+            before_state: AuditField::NotApplicable,
+            after_state: AuditField::NotApplicable,
+        };
+        assert_eq!(denial, &expected_denial);
+        assert!(denial.timestamp_ms > 0);
+        assert!(matches!(
+            &denial.correlation,
+            AuditCorrelation::Observed(id) if !id.is_empty()
+        ));
+        let suffix = denial.event_id.strip_prefix("gateway-authz-").unwrap();
+        assert_eq!(suffix.len(), 32);
+        assert!(u128::from_str_radix(suffix, 16).is_ok());
+    }
     let rotation_correlation = rotation_audit.correlation.clone();
     assert!(matches!(
         &rotation_correlation,
@@ -9103,10 +9209,14 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
         .map(|record| expected_authentication(record))
         .collect::<Vec<_>>();
     expected_events.push(rotation_audit.clone());
+    expected_events.extend(denial_events.iter().map(|record| (**record).clone()));
     expected_events.sort_by_key(|record| (record.timestamp_ms, record.event_id.clone()));
     let mut observed_events = events.to_vec();
     observed_events.sort_by_key(|record| (record.timestamp_ms, record.event_id.clone()));
     assert_eq!(observed_events, expected_events);
+    let audit_json = serde_json::to_string(&records).unwrap();
+    assert!(!audit_json.contains("hidden-fixture-value"));
+    assert!(!audit_json.contains("rotation-fixture-value"));
     let operation = rockstream_control::ManagementOperationStore::new(
         rockstream_storage::build_runtime_object_store(&shard_dir, "gateway-shard").unwrap(),
     )

@@ -23012,10 +23012,20 @@ enum CreateSinkOptionValue {
 const CREATE_SINK_NEXT_STEPS: &str =
     "check CREATE SINK syntax, referenced view name, and WITH option types; use catalog=filesystem|glue|rest|hive|ducklake.";
 
+fn diagnostic_sqlstate(message: &str) -> String {
+    message
+        .split_once(']')
+        .and_then(|(code, _)| code.strip_prefix('['))
+        .and_then(parse_diagnostic_code)
+        .and_then(ErrorDescriptor::lookup)
+        .map(|descriptor| descriptor.sqlstate.clone())
+        .unwrap_or_else(|| "42601".to_owned())
+}
+
 fn create_sink_error_response(message: String) -> Response<'static> {
     Response::Error(Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
-        "42601".to_owned(),
+        diagnostic_sqlstate(&message),
         message,
     )))
 }
@@ -23518,16 +23528,9 @@ const ALTER_SECRET_NEXT_STEPS: &str = "syntax: ALTER SECRET <name> SET (KEY = 'V
 const DROP_SECRET_NEXT_STEPS: &str = "syntax: DROP SECRET [IF EXISTS] <name>";
 
 fn secret_error_response(message: String) -> Response<'static> {
-    let sqlstate = message
-        .split_once(']')
-        .and_then(|(code, _)| code.strip_prefix('['))
-        .and_then(parse_diagnostic_code)
-        .and_then(ErrorDescriptor::lookup)
-        .map(|descriptor| descriptor.sqlstate.clone())
-        .unwrap_or_else(|| "42601".to_owned());
     Response::Error(Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
-        sqlstate,
+        diagnostic_sqlstate(&message),
         message,
     )))
 }
@@ -23771,7 +23774,7 @@ const ALTER_SOURCE_NEXT_STEPS: &str =
 fn create_source_error_response(message: String) -> Response<'static> {
     Response::Error(Box::new(ErrorInfo::new(
         "ERROR".to_owned(),
-        "42601".to_owned(),
+        diagnostic_sqlstate(&message),
         message,
     )))
 }
