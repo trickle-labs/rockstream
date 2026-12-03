@@ -13750,6 +13750,7 @@ impl GatewayHandler {
                             // See RS write.idempotency_key_stuck.
                             if let Some(mut session) = self.sessions.get_mut(conn_id) {
                                 session.idempotency_key = None;
+                                session.idempotency_operation_id = None;
                                 session.source_epoch_envelope = None;
                             }
                         }
@@ -13932,6 +13933,7 @@ impl GatewayHandler {
             if check_idempotency {
                 if let Some(mut session) = conn_id.and_then(|id| self.sessions.get_mut(id)) {
                     session.idempotency_key = None;
+                    session.idempotency_operation_id = None;
                     session.source_epoch_envelope = None;
                 }
             }
@@ -26265,6 +26267,9 @@ mod s4_tests {
                 sub: "alice".to_string(),
             };
             s.idempotency_key = Some([1u8; 16]);
+            s.idempotency_operation_id =
+                Some("00000000-0000-4000-8000-000000000001".to_string());
+            s.source_epoch_envelope = Some(7);
         }
 
         handler
@@ -26275,6 +26280,11 @@ mod s4_tests {
             .dispatch_async_with_conn("COMMIT", Some(conn_id))
             .await
             .unwrap();
+
+        let session = handler.sessions.get(conn_id).unwrap();
+        assert_eq!(session.idempotency_key, None);
+        assert_eq!(session.idempotency_operation_id, None);
+        assert_eq!(session.source_epoch_envelope, None);
 
         let events = log.read_all().unwrap();
         assert!(
