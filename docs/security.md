@@ -165,6 +165,12 @@ For full assessor findings, verification records, and machine-readable audit met
 
 This matrix describes reachable implementation surfaces, not final v0.73 qualification. The assembled release evidence remains tracked by [#307](https://github.com/trickle-labs/rockstream/issues/307).
 
+## Legacy role compatibility (v0.73)
+
+The approved [v0.73 compatibility profile](implementation-plans/v0.73-authorization-policy.md#compatibility-mapping) maps only verified stored grants and preserves their original scope. It maps `Viewer` to `data.read`, `PipelineOwner` to that behavior plus the existing PipelineOwner operations, and `Admin` to both sets plus the existing Admin operations and same-scope cross-namespace access. The exact action list is in the profile; legacy `Admin` does not mean the modern `administrator` or `operator` preset.
+
+The current `AclEntry` store is in-memory and has no catalog loader for historical ACL records. `CatalogRoleEntry` and the CLI `--identity-role` value do not establish authorization. No migration is claimed for a stored representation the current code cannot verify; the migration path and old-format rejection still need release qualification.
+
 The gateway supports unauthenticated `off` only on numeric loopback listeners
 for local development; any non-loopback bind fails with `RS-0002`. Use an
 authenticated mode for remote clients. Other modes include SCRAM, RS256 OIDC
