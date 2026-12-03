@@ -12799,6 +12799,16 @@ impl GatewayHandler {
                     Some(s.secret_type.to_string()),
                     Some(s.created_at.to_string()),
                     Some(s.updated_at.to_string()),
+                    Some(s.version.to_string()),
+                    Some(
+                        serde_json::Value::Array(
+                            s.consumer_references
+                                .into_iter()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        )
+                        .to_string(),
+                    ),
                 ]
             })
             .collect();
@@ -12809,6 +12819,8 @@ impl GatewayHandler {
                 "type".to_string(),
                 "created_at".to_string(),
                 "updated_at".to_string(),
+                "version".to_string(),
+                "consumer_references".to_string(),
             ],
             rows,
         })

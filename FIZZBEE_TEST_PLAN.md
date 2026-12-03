@@ -853,6 +853,16 @@ checks that replay leaves the complete deletion-correlated audit records
 unchanged. This security-catalog mutation does not change the coordinator,
 worker, lease, or epoch transitions modeled by M1–M7.
 
+The authorized `SHOW SECRETS` metadata projection exposes the existing secret
+version and sorted, deduplicated source/sink consumer references. It reads
+durable metadata without changing secret writes, credential resolution,
+rotation-operation transitions, or epoch coordination. The
+`administrator_can_manage_secret_and_read_only_its_metadata` and
+`secret_literal_is_absent_from_audit_and_metadata_artifacts` regressions check
+the public result shape, value redaction, and durable reference listing. This
+read-only projection adds no M1–M7 state transition; end-to-end rotation-status
+evidence remains open under V073-05.
+
 The legacy ACL documentation clarification records that `AclStore` is
 in-memory and has no catalog reader or writer. It changes no coordinator,
 worker, lease, or epoch state transition and adds no formal guarantee.

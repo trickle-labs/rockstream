@@ -8751,6 +8751,8 @@ async fn pgoutput_secret_rotation_keeps_release_worker_alive_and_recovers_result
     assert_eq!(before_restart.len(), 1);
     assert_eq!(before_restart[0][0].as_deref(), Some("pg_auth"));
     assert_eq!(before_restart[0][1].as_deref(), Some("postgres_role"));
+    assert_eq!(before_restart[0][4].as_deref(), Some("2"));
+    assert_eq!(before_restart[0][5].as_deref(), Some("[\"orders\"]"));
     assert!(!serde_json::to_string(&before_restart)
         .unwrap()
         .contains("rotated-fixture-value"));

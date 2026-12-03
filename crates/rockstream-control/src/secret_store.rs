@@ -343,6 +343,7 @@ pub struct SecretListing {
     pub created_at: u64,
     pub updated_at: u64,
     pub version: u64,
+    pub consumer_references: Vec<String>,
 }
 
 /// Construct the SlateDB binary key for a secret:
@@ -1390,6 +1391,7 @@ impl SecretStore {
                     created_at: encrypted.metadata.created_at,
                     updated_at: encrypted.metadata.updated_at,
                     version: encrypted.metadata.version,
+                    consumer_references: encrypted.metadata.source_refs,
                 });
                 self.metrics
                     .secret_scan_fill_level
@@ -1410,6 +1412,7 @@ impl SecretStore {
                         created_at: enc.metadata.created_at,
                         updated_at: enc.metadata.updated_at,
                         version: enc.metadata.version,
+                        consumer_references: enc.metadata.source_refs.clone(),
                     });
                 }
             }
@@ -1419,6 +1422,10 @@ impl SecretStore {
         }
 
         listings.sort_by(|a, b| a.name.cmp(&b.name));
+        for listing in &mut listings {
+            listing.consumer_references.sort();
+            listing.consumer_references.dedup();
+        }
         Ok(listings)
     }
 

@@ -696,7 +696,14 @@ async fn administrator_can_manage_secret_and_read_only_its_metadata() {
     let schema = query.row_schema();
     assert_eq!(
         schema.iter().map(|field| field.name()).collect::<Vec<_>>(),
-        vec!["name", "type", "created_at", "updated_at"]
+        vec![
+            "name",
+            "type",
+            "created_at",
+            "updated_at",
+            "version",
+            "consumer_references"
+        ]
     );
     let metadata = secret_store
         .get_secret_metadata(1, "kafka_auth")
@@ -711,6 +718,8 @@ async fn administrator_can_manage_secret_and_read_only_its_metadata() {
             Some("sasl_plain".to_string()),
             Some(metadata.created_at.to_string()),
             Some(metadata.updated_at.to_string()),
+            Some(metadata.version.to_string()),
+            Some("[]".to_string()),
         ]
     );
     assert!(rows.next().await.is_none());
@@ -758,6 +767,8 @@ async fn administrator_can_manage_secret_and_read_only_its_metadata() {
             Some("sasl_plain".to_string()),
             Some(sales_metadata.created_at.to_string()),
             Some(sales_metadata.updated_at.to_string()),
+            Some(sales_metadata.version.to_string()),
+            Some("[]".to_string()),
         ]
     );
     assert!(sales_rows.next().await.is_none());

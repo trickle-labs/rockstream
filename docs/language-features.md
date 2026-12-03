@@ -13,6 +13,8 @@ DROP SECRET kafka_auth;
 
 Sources and sinks may use `secret = '<name>'`; inline credential values are
 rejected and secret references are validated before catalog registration.
+`SHOW SECRETS` returns identifiers, timestamps, versions, and consumer references
+as metadata; it never returns secret values.
 
 This inventory collects the SQL, DML, and DDL surface that appears across the current README, ROADMAP, concepts guide, connector guide, index-tuning guide, and the `rockstream-sql`/`rockstream-gateway` frontend crates.
 
